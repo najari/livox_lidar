@@ -1,0 +1,34 @@
+[package]
+name = "livox-viewer"
+version = "0.1.0"
+edition = "2024"
+description = "Livox Mid-360 point cloud viewer (Rust + egui)"
+default-run = "livox-viewer"
+
+[workspace]
+members = [".", "web"]
+
+[dependencies]
+crc32fast = "1.5.6"
+crossbeam-channel = "0.5.17"
+eframe = { version = "0.38.0", default-features = false, features = ["glow", "default_fonts"] }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+
+# Native only: sockets, file dialogs, clock, WebSocket bridge. The web build (web/) uses the rest.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+rfd = { version = "0.18.0", default-features = false }
+socket2 = { version = "0.6.5", features = ["all"] }
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"

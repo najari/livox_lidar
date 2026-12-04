@@ -1,0 +1,20 @@
+# Vendor downloads (Livox Viewer 2 installer and its unpacked copy) — get them from livoxtech.com
+/download/
+/LivoxViewer2/
+
+# Point-cloud data: official samples (>100 MB) and local recordings
+*.lvx2
+/samples/
+
+# Rust build output
+target/
+livox-viewer/web/dist/
+
+# Python
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+
+# Local logs
+*.log
