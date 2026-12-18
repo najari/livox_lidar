@@ -6,6 +6,14 @@
 //!   --color NAME                   reflectivity | distance | height | single
 //!   --record SEC                   record SEC seconds to LVX2 right after connecting
 //!   --bench                        vsync off, to measure how fast frames can be drawn
+//!   --full-screenshot              --screenshot saves the whole window, not just the 3D view
+//!
+//! Extension options:
+//!   --sim-pattern CSV              simulator fires along a Livox scan pattern table (F2)
+//!   --sim-rotate DPS               simulated lidar turns about Z at DPS deg/s (F3 test motion)
+//!   --deskew                       IMU rotation compensation on (F3)
+//!   --record-format lvx2|mcap      format used by recording (F4)
+//!   --convert IN.lvx2 OUT.mcap     convert and exit, no window (F4)
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::path::PathBuf;
@@ -19,6 +27,10 @@ fn main() -> eframe::Result {
     let mut cfg_path: Option<PathBuf> = None;
     let mut window: Option<f32> = None;
     let mut color: Option<String> = None;
+    let mut sim_pattern: Option<String> = None;
+    let mut sim_rotate: Option<f32> = None;
+    let mut deskew = false;
+    let mut record_format: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut val = || args.next().unwrap_or_else(|| usage(&format!("{a}에 값이 필요합니다")));
@@ -36,6 +48,15 @@ fn main() -> eframe::Result {
             "--screenshot" => start.screenshot = Some(PathBuf::from(val())),
             "--record" => start.record_s = val().parse().ok(),
             "--bench" => start.bench = true,
+            "--full-screenshot" => start.full_window = true,
+            "--sim-pattern" => sim_pattern = Some(val()),
+            "--sim-rotate" => sim_rotate = val().parse().ok(),
+            "--deskew" => deskew = true,
+            "--record-format" => record_format = Some(val()),
+            "--convert" => {
+                let (src, dst) = (PathBuf::from(val()), PathBuf::from(val()));
+                convert(&src, &dst);
+            }
             "-h" | "--help" => usage(""),
             other => usage(&format!("알 수 없는 옵션: {other}")),
         }
@@ -47,6 +68,21 @@ fn main() -> eframe::Result {
     }
     if let Some(c) = color {
         cfg.color_mode = c;
+    }
+    if let Some(p) = sim_pattern {
+        cfg.sim_pattern_csv = p;
+    }
+    if let Some(r) = sim_rotate {
+        cfg.sim_rotate_dps = r;
+    }
+    if deskew {
+        cfg.deskew = true;
+    }
+    if let Some(f) = record_format {
+        if f != "lvx2" && f != "mcap" {
+            usage("--record-format은 lvx2 또는 mcap입니다");
+        }
+        cfg.record_format = f;
     }
     // Test runs never overwrite the user's settings.
     let save_path = if start.after_s.is_some() { None } else { Some(path) };
@@ -65,11 +101,27 @@ fn main() -> eframe::Result {
     )
 }
 
+/// LVX2 -> MCAP without opening a window. Exits the process.
+fn convert(src: &std::path::Path, dst: &std::path::Path) -> ! {
+    match livox_viewer::rosbag::convert_lvx2(src, dst) {
+        Ok(st) => {
+            println!("{}: PointCloud2 {}개, 점 {}개, {:.1} MB", dst.display(), st.cloud_messages, st.points, st.bytes as f64 / 1e6);
+            std::process::exit(0)
+        }
+        Err(e) => {
+            eprintln!("변환 실패: {e}");
+            std::process::exit(1)
+        }
+    }
+}
+
 fn usage(err: &str) -> ! {
     if !err.is_empty() {
         eprintln!("{err}");
     }
     eprintln!("사용법: livox-viewer [--sim | --live | --file X.lvx2] [--config PATH] [--window SEC] [--color NAME]");
+    eprintln!("        확장: --sim-pattern CSV --sim-rotate DPS --deskew --record-format lvx2|mcap");
+    eprintln!("        변환: --convert IN.lvx2 OUT.mcap");
     eprintln!("        시험용: --after SEC --screenshot PNG --record SEC --bench");
     std::process::exit(2)
 }

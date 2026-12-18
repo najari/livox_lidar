@@ -4,11 +4,14 @@
 
 pub mod cloud;
 pub mod config;
+pub mod deskew;
 pub mod device;
 pub mod export;
 pub mod gui;
 pub mod lvx2;
 pub mod protocol;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod rosbag;
 pub mod sim;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod source;

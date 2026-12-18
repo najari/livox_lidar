@@ -6,7 +6,7 @@ Livox Mid-360 라이다용 자체 점군 뷰어입니다. 공식 Livox Viewer 2�
 
 | 경로 | 내용 |
 | --- | --- |
-| [`livox-viewer/`](livox-viewer/) | 데스크톱 뷰어 (Rust + egui). 실시간 표시, 장치 상태·설정, LVX2 녹화·재생, PCD/PLY 내보내기, 가상 라이다 |
+| [`livox-viewer/`](livox-viewer/) | 데스크톱 뷰어 (Rust + egui). 실시간 표시, 장치 상태·설정(FOV, 설치 자세, 감지 모드, IMU, 진단), IMU 회전 보정, LVX2·MCAP(ROS 2 bag) 녹화, LVX2 재생, PCD/PLY 내보내기, 가상 라이다 |
 | [`livox-viewer/web/`](livox-viewer/web/) | 웹 뷰어 (wasm, WebGL2)와 `livox-web` 브리지 (UDP → WebSocket) |
 | [`viewer/`](viewer/) | 처음 만든 Python 시험판 (PySide6 + pyqtgraph). 참조용 |
 | [`tools/`](tools/) | 장치 탐색·점검 스크립트, PC IP 설정 스크립트 |
@@ -28,6 +28,18 @@ livox-viewer\run_web.bat [--sim] [--lan] [--port N]
 
 데스크톱 뷰어, 웹 브리지, Livox Viewer 2는 같은 UDP 포트를 쓰므로 한 번에 하나만 실행합니다.
 
+데스크톱 뷰어의 추가 옵션입니다. 화면의 같은 항목은 `config.json`에 저장됩니다.
+
+| 옵션 | 뜻 |
+| --- | --- |
+| `--deskew` | IMU 회전 보정을 켭니다. 자이로로 자세를 따라가며 점을 고정 좌표에 놓습니다. 위치 이동은 보정하지 않습니다. |
+| `--record-format mcap` | 녹화를 MCAP(ROS 2 bag)으로 합니다. `/livox/lidar`(PointCloud2, 10 Hz)와 `/livox/imu`(Imu)가 들어갑니다. |
+| `--convert IN.lvx2 OUT.mcap` | LVX2를 MCAP으로 바꾸고 끝냅니다. LVX2에는 IMU가 없어 점 토픽만 들어갑니다. |
+| `--sim-pattern mid360.csv` | 가상 라이다가 Livox 스캔 패턴표([livox_laser_simulation](https://github.com/Livox-SDK/livox_laser_simulation) `scan_mode/mid360.csv`)를 따릅니다. 파일은 따로 받습니다. |
+| `--sim-rotate 30` | 가상 라이다가 Z축으로 초당 30도 돕니다. 회전 보정 시험용입니다. |
+
+MCAP 파일 요약은 `cargo run --example mcap_info -- FILE.mcap`으로 봅니다.
+
 ## 빌드와 테스트
 
 ```bat
@@ -40,7 +52,7 @@ powershell -File web\build.ps1   rem wasm → web\dist (wasm32-unknown-unknown, 
 ## 저장소에 없는 것
 
 - Livox Viewer 2 설치 파일, 공식 샘플 `.lvx2` (200 MB 이상): [Mid-360 다운로드 페이지](https://www.livoxtech.com/mid-360/downloads)에서 받아 `download/`, `samples/`에 둡니다. 웹 브리지는 `samples/`의 파일을 목록에 보여 줍니다.
-- 녹화 파일(`*.lvx2`)과 빌드 결과물(`target/`, `web/dist/`).
+- 녹화 파일(`*.lvx2`, `*.mcap`)과 빌드 결과물(`target/`, `web/dist/`).
 
 ## 라이선스
 

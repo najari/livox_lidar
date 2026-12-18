@@ -4,6 +4,7 @@
 
 # Point-cloud data: official samples (>100 MB) and local recordings
 *.lvx2
+*.mcap
 /samples/
 
 # Rust build output

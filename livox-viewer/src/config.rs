@@ -18,6 +18,16 @@ pub struct Config {
     pub grid_z: f32,
     pub record_dir: String,
     pub last_open_dir: String,
+    /// lvx2 | mcap
+    pub record_format: String,
+    /// F3: turn points by the IMU orientation (live sources only).
+    pub deskew: bool,
+    /// F1: move points by the lidar's install attitude (when deskew is off).
+    pub apply_install: bool,
+    /// F2: Livox scan pattern table for the simulator (livox_laser_simulation mid360.csv).
+    pub sim_pattern_csv: String,
+    /// F3 test motion: the simulated lidar turns about Z at this rate (deg/s).
+    pub sim_rotate_dps: f32,
 }
 
 impl Default for Config {
@@ -32,6 +42,11 @@ impl Default for Config {
             grid_z: 0.0,
             record_dir: String::new(),
             last_open_dir: String::new(),
+            record_format: "lvx2".into(),
+            deskew: false,
+            apply_install: false,
+            sim_pattern_csv: String::new(),
+            sim_rotate_dps: 0.0,
         }
     }
 }

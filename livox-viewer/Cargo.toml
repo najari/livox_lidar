@@ -19,6 +19,7 @@ serde_json = "1.0.154"
 # Native only: sockets, file dialogs, clock, WebSocket bridge. The web build (web/) uses the rest.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+mcap = { version = "0.26", default-features = false }
 rfd = { version = "0.18.0", default-features = false }
 socket2 = { version = "0.6.5", features = ["all"] }
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }

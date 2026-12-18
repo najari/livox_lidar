@@ -48,6 +48,18 @@ pub const KEY_MAC: u16 = 0x8005;
 pub const KEY_CUR_WORK_STATE: u16 = 0x8006;
 pub const KEY_CORE_TEMP: u16 = 0x8007;
 pub const KEY_POWERUP_CNT: u16 = 0x8008;
+// Settings and diagnostics added in the 2026-12 extension (Mid-360 protocol key table).
+pub const KEY_INSTALL_ATTITUDE: u16 = 0x0012;
+pub const KEY_FOV_CFG0: u16 = 0x0015;
+pub const KEY_FOV_CFG1: u16 = 0x0016;
+pub const KEY_FOV_CFG_EN: u16 = 0x0017;
+pub const KEY_DETECT_MODE: u16 = 0x0018;
+pub const KEY_TIME_FILTER: u16 = 0x0026;
+pub const KEY_IMU_SENSOR_CFG: u16 = 0x002B;
+pub const KEY_TIME_OFFSET: u16 = 0x800B;
+pub const KEY_TIME_SYNC_TYPE: u16 = 0x800C;
+pub const KEY_DIAG_STATUS: u16 = 0x800E;
+pub const KEY_HMS_CODE: u16 = 0x8011;
 
 pub const WORK_MODE_SAMPLING: u8 = 0x01;
 pub const WORK_MODE_IDLE: u8 = 0x02;
@@ -399,6 +411,172 @@ pub fn decode_discovery_ack(data: &[u8]) -> Result<DiscoveryInfo, ProtocolError>
     Ok(DiscoveryInfo { dev_type: data[1], sn: cstr(&data[2..18]), ip: ip_from(&data[18..]), cmd_port: u16le(data, 22) })
 }
 
+/// 0x0012: where the lidar sits on the user's machine. The lidar only stores it.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct InstallAttitude {
+    pub roll_deg: f32,
+    pub pitch_deg: f32,
+    pub yaw_deg: f32,
+    pub x_mm: i32,
+    pub y_mm: i32,
+    pub z_mm: i32,
+}
+
+impl InstallAttitude {
+    pub const LEN: usize = 24;
+    pub fn encode(&self) -> Vec<u8> {
+        let mut v = Vec::with_capacity(Self::LEN);
+        for f in [self.roll_deg, self.pitch_deg, self.yaw_deg] {
+            v.extend_from_slice(&f.to_le_bytes());
+        }
+        for i in [self.x_mm, self.y_mm, self.z_mm] {
+            v.extend_from_slice(&i.to_le_bytes());
+        }
+        v
+    }
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        (b.len() >= Self::LEN).then(|| Self {
+            roll_deg: f32le(b, 0),
+            pitch_deg: f32le(b, 4),
+            yaw_deg: f32le(b, 8),
+            x_mm: i32le(b, 12),
+            y_mm: i32le(b, 16),
+            z_mm: i32le(b, 20),
+        })
+    }
+    pub fn is_identity(&self) -> bool {
+        *self == Self::default()
+    }
+    /// R = Rz(yaw) * Ry(pitch) * Rx(roll), row-major (same convention as LVX2 extrinsics).
+    pub fn rotation(&self) -> [[f32; 3]; 3] {
+        rpy_matrix(self.roll_deg, self.pitch_deg, self.yaw_deg)
+    }
+    /// Lidar frame -> machine frame, metres.
+    pub fn transform(&self, pts: &mut [[f32; 3]]) {
+        let r = self.rotation();
+        let t = [self.x_mm as f32 * 1e-3, self.y_mm as f32 * 1e-3, self.z_mm as f32 * 1e-3];
+        for p in pts {
+            *p = [0, 1, 2].map(|i| r[i][0] * p[0] + r[i][1] * p[1] + r[i][2] * p[2] + t[i]);
+        }
+    }
+}
+
+/// R = Rz(yaw) * Ry(pitch) * Rx(roll), angles in degrees, row-major.
+pub fn rpy_matrix(roll_deg: f32, pitch_deg: f32, yaw_deg: f32) -> [[f32; 3]; 3] {
+    let [r, pch, y] = [roll_deg, pitch_deg, yaw_deg].map(f32::to_radians);
+    let (sr, cr, sp, cp, sy, cy) = (r.sin(), r.cos(), pch.sin(), pch.cos(), y.sin(), y.cos());
+    [
+        [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+        [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+        [-sp, cp * sr, cp * cr],
+    ]
+}
+
+/// 0x0015 / 0x0016: one FOV window, whole degrees. Points outside come back with depth 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FovCfg {
+    pub yaw_start: i32,
+    pub yaw_stop: i32,
+    pub pitch_start: i32,
+    pub pitch_stop: i32,
+}
+
+impl Default for FovCfg {
+    fn default() -> Self {
+        Self { yaw_start: 0, yaw_stop: 359, pitch_start: -7, pitch_stop: 52 }
+    }
+}
+
+impl FovCfg {
+    pub const LEN: usize = 20;
+    pub fn encode(&self) -> Vec<u8> {
+        let mut v = Vec::with_capacity(Self::LEN);
+        for i in [self.yaw_start, self.yaw_stop, self.pitch_start, self.pitch_stop, 0] {
+            v.extend_from_slice(&i.to_le_bytes());
+        }
+        v
+    }
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        (b.len() >= 16).then(|| Self { yaw_start: i32le(b, 0), yaw_stop: i32le(b, 4), pitch_start: i32le(b, 8), pitch_stop: i32le(b, 12) })
+    }
+    /// The ranges the protocol allows: yaw [0, 360), pitch (-10, 60).
+    pub fn validate(&self) -> Result<(), String> {
+        let yaw_ok = |v: i32| (0..360).contains(&v);
+        let pitch_ok = |v: i32| v > -10 && v < 60;
+        if !yaw_ok(self.yaw_start) || !yaw_ok(self.yaw_stop) {
+            return Err("yaw는 0 이상 360 미만이어야 합니다".into());
+        }
+        if !pitch_ok(self.pitch_start) || !pitch_ok(self.pitch_stop) || self.pitch_start >= self.pitch_stop {
+            return Err("pitch는 -10 초과 60 미만이고 시작이 끝보다 작아야 합니다".into());
+        }
+        Ok(())
+    }
+}
+
+/// 0x002B: IMU output rate and ranges, as option indices.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImuSensorCfg {
+    pub rate: u8,
+    pub accel_range: u8,
+    pub gyro_range: u8,
+}
+
+pub const IMU_RATES: [&str; 4] = ["200 Hz", "500 Hz", "100 Hz", "50 Hz"];
+pub const IMU_ACCEL_RANGES: [&str; 4] = ["±4 g", "±8 g", "±16 g", "±32 g"];
+pub const IMU_GYRO_RANGES: [&str; 8] = ["±2000 dps", "±1000 dps", "±500 dps", "±250 dps", "±125 dps", "±62.5 dps", "±31.25 dps", "±15.625 dps"];
+
+impl ImuSensorCfg {
+    pub fn encode(&self) -> Vec<u8> {
+        vec![self.rate, self.accel_range, self.gyro_range]
+    }
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        (b.len() >= 3).then(|| Self { rate: b[0], accel_range: b[1], gyro_range: b[2] })
+    }
+    pub fn valid(&self) -> bool {
+        (self.rate as usize) < IMU_RATES.len() && (self.accel_range as usize) < IMU_ACCEL_RANGES.len() && (self.gyro_range as usize) < IMU_GYRO_RANGES.len()
+    }
+}
+
+/// 0x800E: a 4-bit level per module.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DiagStatus(pub u16);
+
+pub const DIAG_MODULES: [&str; 4] = ["시스템", "스캔", "측거", "통신"];
+
+impl DiagStatus {
+    /// [system, scan, ranging, communication]
+    pub fn levels(&self) -> [u8; 4] {
+        [0, 1, 2, 3].map(|i| ((self.0 >> (4 * i)) & 0xF) as u8)
+    }
+    pub fn worst(&self) -> u8 {
+        self.levels().into_iter().max().unwrap_or(0)
+    }
+}
+
+pub fn diag_level_text(l: u8) -> &'static str {
+    match l {
+        0 => "정상",
+        1 => "경고",
+        2 => "오류",
+        3 => "안전 오류",
+        _ => "알 수 없음",
+    }
+}
+
+pub fn time_sync_text(t: u8) -> String {
+    match t {
+        0 => "동기 없음".into(),
+        1 => "PTP".into(),
+        2 => "GPS".into(),
+        other => format!("0x{other:02X}"),
+    }
+}
+
+/// 0x8011: the non-zero diagnostic trouble codes.
+pub fn hms_codes(b: &[u8]) -> Vec<u32> {
+    b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).filter(|&c| c != 0).collect()
+}
+
 /// NUL-terminated bytes to a string.
 pub fn cstr(b: &[u8]) -> String {
     let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
@@ -522,7 +700,7 @@ pub fn build_data_packet(
 }
 
 pub fn build_point_packet(points: &[RawPoint], udp_cnt: u16, timestamp_ns: u64, with_crc: bool) -> Vec<u8> {
-    build_data_packet(DT_CART_HIGH, &encode_high(points), points.len() as u16, udp_cnt, timestamp_ns, 0, 4750, with_crc)
+    build_data_packet(DT_CART_HIGH, &encode_high(points), points.len() as u16, udp_cnt, timestamp_ns, 0, MID360_TIME_INTERVAL, with_crc)
 }
 
 pub fn build_imu_packet(gyro: [f32; 3], acc: [f32; 3], timestamp_ns: u64) -> Vec<u8> {
@@ -567,27 +745,39 @@ impl PointBatch {
     }
 }
 
+/// time_interval a real Mid-360 puts in every point packet (fw 13.18.0221): 4750 x 0.1 us
+/// for 96 points. LVX2 packages carry no time_interval, so their points use this one.
+pub const MID360_TIME_INTERVAL: u16 = 4750;
+
+/// Seconds between two points of a packet. livox_ros_driver2 spreads time_interval evenly
+/// over dot_num the same way.
+pub fn point_step_s(time_interval: u16, dot_num: usize) -> f64 {
+    if dot_num == 0 { 0.0 } else { time_interval as f64 * 1e-7 / dot_num as f64 }
+}
+
 /// Decode `dot_num` records of `data_type` from `body` and append valid points (zero = no return).
-pub fn decode_records(data_type: u8, body: &[u8], dot_num: usize, t: f64, out: &mut PointBatch) {
+/// Record i is stamped `t + i * step` (seconds).
+pub fn decode_records(data_type: u8, body: &[u8], dot_num: usize, t: f64, step: f64, out: &mut PointBatch) {
+    let ti = |i: usize| t + i as f64 * step;
     match data_type {
         DT_CART_HIGH => {
-            for r in body.chunks_exact(14).take(dot_num) {
+            for (i, r) in body.chunks_exact(14).take(dot_num).enumerate() {
                 let (x, y, z) = (i32le(r, 0), i32le(r, 4), i32le(r, 8));
                 if x != 0 || y != 0 || z != 0 {
-                    out.push([x as f32 * 1e-3, y as f32 * 1e-3, z as f32 * 1e-3], r[12], r[13], t);
+                    out.push([x as f32 * 1e-3, y as f32 * 1e-3, z as f32 * 1e-3], r[12], r[13], ti(i));
                 }
             }
         }
         DT_CART_LOW => {
-            for r in body.chunks_exact(8).take(dot_num) {
+            for (i, r) in body.chunks_exact(8).take(dot_num).enumerate() {
                 let (x, y, z) = (i16le(r, 0), i16le(r, 2), i16le(r, 4));
                 if x != 0 || y != 0 || z != 0 {
-                    out.push([x as f32 * 1e-2, y as f32 * 1e-2, z as f32 * 1e-2], r[6], r[7], t);
+                    out.push([x as f32 * 1e-2, y as f32 * 1e-2, z as f32 * 1e-2], r[6], r[7], ti(i));
                 }
             }
         }
         DT_SPHERICAL => {
-            for r in body.chunks_exact(10).take(dot_num) {
+            for (i, r) in body.chunks_exact(10).take(dot_num).enumerate() {
                 let depth = u32le(r, 0);
                 if depth == 0 {
                     continue;
@@ -595,7 +785,7 @@ pub fn decode_records(data_type: u8, body: &[u8], dot_num: usize, t: f64, out: &
                 let d = depth as f32 * 1e-3;
                 let theta = (u16le(r, 4) as f32 * 0.01).to_radians(); // zenith
                 let phi = (u16le(r, 6) as f32 * 0.01).to_radians(); // azimuth
-                out.push([d * theta.sin() * phi.cos(), d * theta.sin() * phi.sin(), d * theta.cos()], r[8], r[9], t);
+                out.push([d * theta.sin() * phi.cos(), d * theta.sin() * phi.sin(), d * theta.cos()], r[8], r[9], ti(i));
             }
         }
         _ => {}
@@ -616,7 +806,7 @@ pub fn decode_point_packets<'a>(pkts: impl IntoIterator<Item = &'a [u8]>) -> (Po
         if POINT_HEADER_LEN + n * size > p.len() {
             continue;
         }
-        decode_records(h.data_type, &p[POINT_HEADER_LEN..], n, h.timestamp as f64 * 1e-9, &mut out);
+        decode_records(h.data_type, &p[POINT_HEADER_LEN..], n, h.timestamp as f64 * 1e-9, point_step_s(h.time_interval, n), &mut out);
         headers.push(h);
     }
     (out, headers)
@@ -737,7 +927,42 @@ mod tests {
             assert!((b.xyz[i][0] - p.x as f32 / 1000.0).abs() < 1e-6);
             assert_eq!((b.refl[i], b.tag[i]), (p.refl, p.tag));
         }
-        assert!(b.t.iter().all(|&t| t == 1.5));
+        // per-point time: record i at t0 + i * 475 us / 96; the last point ~470 us after the first
+        assert_eq!(b.t[0], 1.5);
+        let step = point_step_s(MID360_TIME_INTERVAL, 96);
+        assert!((b.t[94] - (1.5 + 95.0 * step)).abs() < 1e-12); // record 95 (record 5 was dropped)
+        assert!((b.t[94] - b.t[0] - 470.05e-6).abs() < 0.1e-6);
+        assert!(b.t.windows(2).all(|w| w[1] > w[0]));
+    }
+
+    #[test]
+    fn extension_keys_roundtrip() {
+        let att = InstallAttitude { roll_deg: 1.5, pitch_deg: -2.0, yaw_deg: 90.0, x_mm: 100, y_mm: -200, z_mm: 300 };
+        let b = att.encode();
+        assert_eq!(b.len(), InstallAttitude::LEN);
+        assert_eq!(InstallAttitude::decode(&b), Some(att));
+        let mut pts = [[1.0f32, 0.0, 0.0]];
+        InstallAttitude { yaw_deg: 90.0, x_mm: 1000, ..Default::default() }.transform(&mut pts);
+        assert!((pts[0][0] - 1.0).abs() < 1e-6 && (pts[0][1] - 1.0).abs() < 1e-6 && pts[0][2].abs() < 1e-6);
+
+        let fov = FovCfg { yaw_start: 10, yaw_stop: 200, pitch_start: -5, pitch_stop: 40 };
+        assert_eq!(fov.encode().len(), FovCfg::LEN);
+        assert_eq!(FovCfg::decode(&fov.encode()), Some(fov));
+        assert!(fov.validate().is_ok());
+        assert!(FovCfg { yaw_stop: 360, ..fov }.validate().is_err());
+        assert!(FovCfg { pitch_start: -10, ..fov }.validate().is_err());
+        assert!(FovCfg { pitch_start: 40, ..fov }.validate().is_err());
+
+        let imu = ImuSensorCfg { rate: 1, accel_range: 2, gyro_range: 7 };
+        assert_eq!(ImuSensorCfg::decode(&imu.encode()), Some(imu));
+        assert!(imu.valid() && !ImuSensorCfg { gyro_range: 8, ..imu }.valid());
+
+        let d = DiagStatus(0x1230);
+        assert_eq!(d.levels(), [0, 3, 2, 1]); // system, scan, ranging, communication
+        assert_eq!(d.worst(), 3);
+        let mut hms = vec![0u8; 32];
+        hms[4..8].copy_from_slice(&0x0102_0304u32.to_le_bytes());
+        assert_eq!(hms_codes(&hms), vec![0x0102_0304]);
     }
 
     #[test]

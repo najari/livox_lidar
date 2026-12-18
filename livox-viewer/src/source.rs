@@ -67,7 +67,10 @@ impl Rates {
 #[derive(Default)]
 pub struct Update {
     pub batches: Vec<PointBatch>,
+    /// Newest IMU sample (for the status panel).
     pub imu: Option<ImuSample>,
+    /// Every IMU sample since the last poll, oldest first (deskew, MCAP recording).
+    pub imu_samples: Vec<ImuSample>,
     pub status: Option<KeyValues>,
     pub errors: Vec<String>,
 }
@@ -88,12 +91,15 @@ impl LossCounter {
     }
 }
 
+/// IMU samples kept between polls (10 s at 200 Hz).
+const IMU_QUEUE_MAX: usize = 2000;
+
 /// The receive thread forwards raw point packets here while recording.
 pub type RecordTap = Arc<RwLock<Option<(u32, Sender<(u32, Vec<u8>)>)>>>;
 
 pub struct Shared {
     pub counters: Counters,
-    latest_imu: Mutex<Option<ImuSample>>,
+    imu_queue: Mutex<VecDeque<ImuSample>>,
     latest_status: Mutex<Option<KeyValues>>,
     errors: Mutex<Vec<String>>,
     stop: AtomicBool,
@@ -104,7 +110,7 @@ impl Shared {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             counters: Counters::default(),
-            latest_imu: Mutex::new(None),
+            imu_queue: Mutex::new(VecDeque::new()),
             latest_status: Mutex::new(None),
             errors: Mutex::new(Vec::new()),
             stop: AtomicBool::new(false),
@@ -259,7 +265,8 @@ impl Source {
 
     pub fn poll(&mut self) -> Update {
         let mut u = Update { batches: self.rx.try_iter().collect(), ..Default::default() };
-        u.imu = self.shared.latest_imu.lock().unwrap().take();
+        u.imu_samples = self.shared.imu_queue.lock().unwrap().drain(..).collect();
+        u.imu = u.imu_samples.last().copied();
         u.status = self.shared.latest_status.lock().unwrap().take();
         u.errors = std::mem::take(&mut *self.shared.errors.lock().unwrap());
         let c = &self.shared.counters;
@@ -334,7 +341,11 @@ fn recv_imu(sock: UdpSocket, sh: Arc<Shared>) {
         if let Ok(n) = sock.recv(&mut buf) {
             if let Some(s) = p::decode_imu_packet(&buf[..n]) {
                 sh.counters.imu_packets.fetch_add(1, Ordering::Relaxed);
-                *sh.latest_imu.lock().unwrap() = Some(s);
+                let mut q = sh.imu_queue.lock().unwrap();
+                if q.len() >= IMU_QUEUE_MAX {
+                    q.pop_front(); // nobody polling: keep the newest ~10 s
+                }
+                q.push_back(s);
             }
         }
     }

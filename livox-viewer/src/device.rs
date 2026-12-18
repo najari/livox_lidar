@@ -5,7 +5,7 @@ use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::protocol::{self as p, HostIpCfg, KeyValues, LidarIpCfg};
+use crate::protocol::{self as p, DiagStatus, FovCfg, HostIpCfg, ImuSensorCfg, InstallAttitude, KeyValues, LidarIpCfg};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceError(pub String);
@@ -143,6 +143,121 @@ pub const STATUS_KEYS: &[u16] = &[
     p::KEY_CORE_TEMP,
 ];
 
+/// Settings and diagnostics beyond the basic status (F1). Queried apart from STATUS_KEYS, so
+/// a firmware that refuses one of these keys never breaks the status panel.
+pub const EXT_KEYS: &[u16] = &[
+    p::KEY_INSTALL_ATTITUDE,
+    p::KEY_FOV_CFG0,
+    p::KEY_FOV_CFG1,
+    p::KEY_FOV_CFG_EN,
+    p::KEY_DETECT_MODE,
+    p::KEY_TIME_FILTER,
+    p::KEY_IMU_SENSOR_CFG,
+    p::KEY_TIME_SYNC_TYPE,
+    p::KEY_TIME_OFFSET,
+    p::KEY_DIAG_STATUS,
+    p::KEY_HMS_CODE,
+];
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ExtSettings {
+    pub install: Option<InstallAttitude>,
+    pub fov: [Option<FovCfg>; 2],
+    pub fov_en: Option<u8>,
+    pub detect_mode: Option<u8>,
+    pub time_filter: Option<u8>,
+    pub imu_cfg: Option<ImuSensorCfg>,
+    pub time_sync_type: Option<u8>,
+    pub time_offset_ns: Option<i64>,
+    pub diag: Option<DiagStatus>,
+    pub hms: Option<Vec<u32>>,
+    /// Keys the lidar left out of its answers.
+    pub missing: Vec<u16>,
+}
+
+pub fn detect_mode_text(m: u8) -> String {
+    match m {
+        0 => "보통".into(),
+        1 => "민감".into(),
+        other => format!("0x{other:02X}"),
+    }
+}
+
+impl ExtSettings {
+    pub fn update(&mut self, kv: &KeyValues) -> &mut Self {
+        for (k, v) in kv {
+            match *k {
+                p::KEY_INSTALL_ATTITUDE => self.install = InstallAttitude::decode(v),
+                p::KEY_FOV_CFG0 => self.fov[0] = FovCfg::decode(v),
+                p::KEY_FOV_CFG1 => self.fov[1] = FovCfg::decode(v),
+                p::KEY_FOV_CFG_EN if !v.is_empty() => self.fov_en = Some(v[0]),
+                p::KEY_DETECT_MODE if !v.is_empty() => self.detect_mode = Some(v[0]),
+                p::KEY_TIME_FILTER if !v.is_empty() => self.time_filter = Some(v[0]),
+                p::KEY_IMU_SENSOR_CFG => self.imu_cfg = ImuSensorCfg::decode(v),
+                p::KEY_TIME_SYNC_TYPE if !v.is_empty() => self.time_sync_type = Some(v[0]),
+                p::KEY_TIME_OFFSET if v.len() >= 8 => self.time_offset_ns = Some(p::u64le(v, 0) as i64),
+                p::KEY_DIAG_STATUS if v.len() >= 2 => self.diag = Some(DiagStatus(p::u16le(v, 0))),
+                p::KEY_HMS_CODE => self.hms = Some(p::hms_codes(v)),
+                _ => {}
+            }
+        }
+        self
+    }
+
+    fn has(&self, key: u16) -> bool {
+        match key {
+            p::KEY_INSTALL_ATTITUDE => self.install.is_some(),
+            p::KEY_FOV_CFG0 => self.fov[0].is_some(),
+            p::KEY_FOV_CFG1 => self.fov[1].is_some(),
+            p::KEY_FOV_CFG_EN => self.fov_en.is_some(),
+            p::KEY_DETECT_MODE => self.detect_mode.is_some(),
+            p::KEY_TIME_FILTER => self.time_filter.is_some(),
+            p::KEY_IMU_SENSOR_CFG => self.imu_cfg.is_some(),
+            p::KEY_TIME_SYNC_TYPE => self.time_sync_type.is_some(),
+            p::KEY_TIME_OFFSET => self.time_offset_ns.is_some(),
+            p::KEY_DIAG_STATUS => self.diag.is_some(),
+            p::KEY_HMS_CODE => self.hms.is_some(),
+            _ => false,
+        }
+    }
+
+    /// The writable keys whose value in `new` differs from `self`, each with a line for the
+    /// confirmation dialog. A key `self` does not know (None) is written when `new` has it.
+    pub fn changes(&self, new: &ExtSettings) -> Vec<(u16, Vec<u8>, String)> {
+        let mut out = Vec::new();
+        let opt = |o: Option<String>| o.unwrap_or_else(|| "?".into());
+        if let Some(n) = new.install.filter(|n| self.install != Some(*n)) {
+            let f = |a: InstallAttitude| format!("roll {} pitch {} yaw {}°, x {} y {} z {} mm", a.roll_deg, a.pitch_deg, a.yaw_deg, a.x_mm, a.y_mm, a.z_mm);
+            out.push((p::KEY_INSTALL_ATTITUDE, n.encode(), format!("설치 자세: {} → {}", opt(self.install.map(f)), f(n))));
+        }
+        for i in 0..2 {
+            if let Some(n) = new.fov[i].filter(|n| self.fov[i] != Some(*n)) {
+                let f = |c: FovCfg| format!("yaw {}~{}°, pitch {}~{}°", c.yaw_start, c.yaw_stop, c.pitch_start, c.pitch_stop);
+                out.push((if i == 0 { p::KEY_FOV_CFG0 } else { p::KEY_FOV_CFG1 }, n.encode(), format!("FOV 영역 {i}: {} → {}", opt(self.fov[i].map(f)), f(n))));
+            }
+        }
+        if let Some(n) = new.fov_en.filter(|n| self.fov_en != Some(*n)) {
+            let f = |e: u8| format!("영역0 {}, 영역1 {}", if e & 1 != 0 { "켬" } else { "끔" }, if e & 2 != 0 { "켬" } else { "끔" });
+            out.push((p::KEY_FOV_CFG_EN, vec![n], format!("FOV 사용: {} → {}", opt(self.fov_en.map(f)), f(n))));
+        }
+        if let Some(n) = new.detect_mode.filter(|n| self.detect_mode != Some(*n)) {
+            out.push((p::KEY_DETECT_MODE, vec![n], format!("감지 모드: {} → {}", opt(self.detect_mode.map(detect_mode_text)), detect_mode_text(n))));
+        }
+        if let Some(n) = new.time_filter.filter(|n| self.time_filter != Some(*n)) {
+            let f = |v: u8| if v == 0 { "끔".to_string() } else { "켬".to_string() };
+            out.push((p::KEY_TIME_FILTER, vec![n], format!("GPS 시간 역행 거르기: {} → {}", opt(self.time_filter.map(f)), f(n))));
+        }
+        if let Some(n) = new.imu_cfg.filter(|n| self.imu_cfg != Some(*n)) {
+            let f = |c: ImuSensorCfg| {
+                let g = |list: &[&str], i: u8| list.get(i as usize).copied().unwrap_or("?").to_string();
+                format!("{}, {}, {}", g(&p::IMU_RATES, c.rate), g(&p::IMU_ACCEL_RANGES, c.accel_range), g(&p::IMU_GYRO_RANGES, c.gyro_range))
+            };
+            out.push((p::KEY_IMU_SENSOR_CFG, n.encode(), format!("IMU 설정: {} → {}", opt(self.imu_cfg.map(f)), f(n))));
+        }
+        out
+    }
+}
+
 /// Request/response over the command channel (lidar UDP 56100). Safe to share between threads.
 pub struct ControlClient {
     sock: UdpSocket,
@@ -202,12 +317,34 @@ impl ControlClient {
     }
 
     pub fn query(&self, keys: &[u16]) -> Result<KeyValues, DeviceError> {
-        let ack = self.request(p::CMD_QUERY_PARAM, &p::encode_query(keys))?;
-        let (ret, kv) = p::decode_query_ack(&ack).map_err(|e| DeviceError(e.0))?;
+        let (ret, kv) = self.query_raw(keys)?;
         if ret != 0 {
             return Err(DeviceError(format!("조회 실패: {}", p::ret_code_text(ret))));
         }
         Ok(kv)
+    }
+
+    /// Return code and whatever values came back. Errs only when there is no answer.
+    pub fn query_raw(&self, keys: &[u16]) -> Result<(u8, KeyValues), DeviceError> {
+        let ack = self.request(p::CMD_QUERY_PARAM, &p::encode_query(keys))?;
+        p::decode_query_ack(&ack).map_err(|e| DeviceError(e.0))
+    }
+
+    /// All EXT_KEYS. When the lidar rejects the whole list, asks one key at a time.
+    pub fn query_extended(&self) -> Result<ExtSettings, DeviceError> {
+        let mut ext = ExtSettings::default();
+        let (ret, kv) = self.query_raw(EXT_KEYS)?;
+        ext.update(&kv);
+        if ret != 0 {
+            let missing: Vec<u16> = EXT_KEYS.iter().copied().filter(|&k| !ext.has(k)).collect();
+            for k in missing {
+                if let Ok((0, kv)) = self.query_raw(&[k]) {
+                    ext.update(&kv);
+                }
+            }
+        }
+        ext.missing = EXT_KEYS.iter().copied().filter(|&k| !ext.has(k)).collect();
+        Ok(ext)
     }
 
     pub fn status(&self) -> Result<DeviceStatus, DeviceError> {

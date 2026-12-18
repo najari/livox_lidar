@@ -15,11 +15,13 @@ use super::camera::OrbitCamera;
 use super::render::{self, DrawParams, GpuCloud, SharedGpu, COLOR_MODES};
 use crate::cloud::{PointRing, DEFAULT_CAPACITY};
 use crate::config::Config;
-use crate::device::{discover, ControlClient, DeviceStatus, DiscoverOptions};
+use crate::deskew::Deskew;
+use crate::device::{detect_mode_text, discover, ControlClient, DeviceStatus, DiscoverOptions, ExtSettings};
 use crate::export;
 use crate::lvx2::{Lvx2Device, Lvx2Writer};
 use crate::protocol::{self as p, DiscoveryInfo, ImuSample, LidarIpCfg};
-use crate::sim::FakeLidar;
+use crate::rosbag::{self, BagRecorder};
+use crate::sim::{FakeLidar, ScanPattern, SimOptions};
 use crate::source::Source;
 
 pub const WINDOW_STEPS: [f32; 13] = [0.1, 0.2, 0.3, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 7.0, 10.0];
@@ -51,6 +53,8 @@ pub struct StartOptions {
     pub screenshot: Option<PathBuf>,
     pub record_s: Option<f32>,
     pub bench: bool,
+    /// Save the whole window instead of the 3D view (checks of the side panel).
+    pub full_window: bool,
 }
 
 #[derive(Clone)]
@@ -69,12 +73,19 @@ enum Dialog {
     IpEdit(IpForm),
     IpConfirm(IpForm, LidarIpCfg, Option<Ipv4Addr>),
     RebootConfirm,
+    /// Settings to write: (key, value, line for the user).
+    ExtConfirm(Vec<(u16, Vec<u8>, String)>),
 }
 
 type Job = Box<dyn FnOnce(&mut ViewerApp) + Send>;
 
+enum RecWriter {
+    Lvx2(Lvx2Writer),
+    Mcap(BagRecorder),
+}
+
 struct Recording {
-    writer: Lvx2Writer,
+    writer: RecWriter,
     started: Instant,
 }
 
@@ -126,7 +137,15 @@ pub struct ViewerApp {
     started_once: bool,
     selftest: Option<SelfTest>,
     record_stop_at: Option<Instant>,
+    /// F3: IMU orientation for rotation compensation.
+    deskew: Deskew,
+    /// F1: last values read from the lidar, and the copy the settings group edits.
+    ext: ExtSettings,
+    ext_form: ExtSettings,
 }
+
+/// Keys refreshed with every status poll (diagnostics and time sync).
+const DIAG_KEYS: &[u16] = &[p::KEY_DIAG_STATUS, p::KEY_HMS_CODE, p::KEY_TIME_SYNC_TYPE, p::KEY_TIME_OFFSET];
 
 impl ViewerApp {
     pub fn new(cc: &eframe::CreationContext<'_>, cfg: Config, cfg_path: Option<PathBuf>, start: StartOptions) -> Self {
@@ -152,7 +171,7 @@ impl ViewerApp {
             sim: None,
             recording: None,
             last_recording: None,
-            record_note: "LVX2 형식으로 저장합니다".into(),
+            record_note: String::new(),
             status: DeviceStatus::default(),
             last_imu: None,
             paused: false,
@@ -180,6 +199,9 @@ impl ViewerApp {
             started_once: false,
             selftest,
             record_stop_at: None,
+            deskew: Deskew::new(),
+            ext: ExtSettings::default(),
+            ext_form: ExtSettings::default(),
         }
     }
 
@@ -246,24 +268,59 @@ impl ViewerApp {
                 let msg = format!("라이다 {} 수신 대기 중", self.cfg.lidar_ip);
                 self.start_source(src, Mode::Live, msg);
                 self.query_status();
+                self.read_ext(false);
             }
             Err(e) => self.error("연결 실패", e.0),
         }
     }
 
+    /// Simulator options from the settings (F2 pattern, F3 rotation). A bad pattern file
+    /// falls back to the built-in pattern with a message.
+    fn sim_options(&mut self) -> SimOptions {
+        let mut opts = SimOptions { pattern: None, rotate_dps: self.cfg.sim_rotate_dps };
+        let path = self.cfg.sim_pattern_csv.trim().to_string();
+        if !path.is_empty() {
+            match ScanPattern::load(Path::new(&path)) {
+                Ok(pat) => {
+                    let (lo, hi) = pat.elevation_range_deg();
+                    let note = pat.warning().unwrap_or_default();
+                    self.say(format!("스캔 패턴 {}점을 읽었습니다 (고각 {lo:.1}~{hi:.1}도). {note}", pat.len()));
+                    opts.pattern = Some(Arc::new(pat));
+                }
+                Err(e) => self.say(format!("{e} 기본 패턴으로 돌립니다.")),
+            }
+        }
+        opts
+    }
+
+    fn start_sim(&mut self) -> bool {
+        if self.sim.is_some() {
+            return true;
+        }
+        let opts = self.sim_options();
+        match FakeLidar::start_with(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST, opts) {
+            Ok(s) => {
+                self.sim = Some(s);
+                true
+            }
+            Err(e) => {
+                self.error("가상 라이다 시작 실패", e.to_string());
+                false
+            }
+        }
+    }
+
     pub fn connect_sim(&mut self) {
         self.disconnect();
-        if self.sim.is_none() {
-            match FakeLidar::start() {
-                Ok(s) => self.sim = Some(s),
-                Err(e) => return self.error("가상 라이다 시작 실패", e.to_string()),
-            }
+        if !self.start_sim() {
+            return;
         }
         match Source::live(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST) {
             Ok(src) => {
                 self.control = ControlClient::new(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST).ok().map(Arc::new);
                 self.start_source(src, Mode::Sim, "가상 라이다 연결됨 (127.0.0.1)".into());
                 self.query_status();
+                self.read_ext(false);
             }
             Err(e) => self.error("연결 실패", e.0),
         }
@@ -291,6 +348,9 @@ impl ViewerApp {
         self.ring.clear();
         self.status = src.file_status.clone().unwrap_or_default();
         self.last_imu = None;
+        self.deskew.reset();
+        self.ext = ExtSettings::default();
+        self.ext_form = ExtSettings::default();
         self.source = Some(src);
         self.mode = mode;
         self.say(msg);
@@ -310,9 +370,7 @@ impl ViewerApp {
         self.discovering = true;
         self.devices.clear();
         let opts = if self.mode == Mode::Sim {
-            if self.sim.is_none() {
-                self.sim = FakeLidar::start().ok();
-            }
+            self.start_sim();
             DiscoverOptions::loopback()
         } else {
             let mut hosts = vec![self.cfg.host_ip];
@@ -341,10 +399,85 @@ impl ViewerApp {
     fn query_status(&mut self) {
         let Some(c) = self.control.clone() else { return };
         self.last_status_query = Instant::now();
-        self.run_bg(move || c.status(), |app, r| match r {
-            Ok(st) => app.status = st,
-            Err(e) => app.say(e.0),
+        self.run_bg(
+            move || (c.status(), c.query_raw(DIAG_KEYS).ok()),
+            |app, (r, diag)| {
+                match r {
+                    Ok(st) => app.status = st,
+                    Err(e) => app.say(e.0),
+                }
+                if let Some((_, kv)) = diag {
+                    app.ext.update(&kv);
+                }
+            },
+        );
+    }
+
+    /// F1: read every extension key into the settings form. `tell`: report the result.
+    fn read_ext(&mut self, tell: bool) {
+        let Some(c) = self.control.clone() else {
+            if tell {
+                self.say("라이다(또는 가상 라이다)에 연결된 상태에서만 쓸 수 있습니다.");
+            }
+            return;
+        };
+        self.run_bg(move || c.query_extended(), move |app, r| match r {
+            Ok(e) => {
+                if tell || !e.missing.is_empty() {
+                    let miss = if e.missing.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" 답하지 않은 키: {}", e.missing.iter().map(|k| format!("0x{k:04X}")).collect::<Vec<_>>().join(", "))
+                    };
+                    app.say(format!("장치 설정을 읽었습니다.{miss}"));
+                }
+                app.ext_form = e.clone();
+                app.ext = e;
+            }
+            Err(e) => {
+                if tell {
+                    app.say(format!("장치 설정 읽기 실패: {e}"));
+                }
+            }
         });
+    }
+
+    /// F1: show what would change, then write after the user confirms.
+    fn review_ext(&mut self) {
+        if self.require_control().is_none() {
+            return;
+        }
+        for (i, f) in self.ext_form.fov.iter().enumerate() {
+            if let Some(Err(e)) = f.map(|f| f.validate()) {
+                return self.error("FOV 영역 값 오류", format!("영역 {i}: {e}"));
+            }
+        }
+        let changes = self.ext.changes(&self.ext_form);
+        if changes.is_empty() {
+            return self.say("바뀐 값이 없습니다.");
+        }
+        self.dialog = Some(Dialog::ExtConfirm(changes));
+    }
+
+    fn apply_ext(&mut self, changes: Vec<(u16, Vec<u8>, String)>) {
+        let Some(c) = self.require_control() else { return };
+        let items: Vec<(u16, Vec<u8>)> = changes.into_iter().map(|(k, v, _)| (k, v)).collect();
+        self.run_bg(
+            move || -> Result<ExtSettings, String> {
+                c.set_params(&items).map_err(|e| e.0)?;
+                c.query_extended().map_err(|e| e.0)
+            },
+            |app, r| match r {
+                Ok(e) => {
+                    app.ext_form = e.clone();
+                    app.ext = e;
+                    app.ring.clear(); // FOV or attitude may have changed what the points mean
+                    app.deskew.reset();
+                    app.say("장치 설정을 적용했습니다.");
+                }
+                Err(e) => app.error("장치 설정 실패", e),
+            },
+        );
     }
 
     fn require_control(&mut self) -> Option<Arc<ControlClient>> {
@@ -428,13 +561,22 @@ impl ViewerApp {
             PathBuf::from(&self.cfg.record_dir)
         };
         let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join(chrono::Local::now().format("%Y%m%d_%H%M%S.lvx2").to_string());
+        let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+        if self.cfg.record_format == "mcap" {
+            let path = dir.join(format!("{stamp}.mcap"));
+            match BagRecorder::start(&path) {
+                Ok(r) => self.recording = Some(Recording { writer: RecWriter::Mcap(r), started: Instant::now() }),
+                Err(e) => self.error("녹화 실패", e),
+            }
+            return;
+        }
+        let path = dir.join(format!("{stamp}.lvx2"));
         let sn = if self.status.sn.is_empty() { "unknown".to_string() } else { self.status.sn.clone() };
         let dev = Lvx2Device::new(&sn, Lvx2Device::id_from_ip(src.lidar_ip));
         match Lvx2Writer::create(&path, &[dev]) {
             Ok(w) => {
                 src.set_record_tap(Some(w.sender()));
-                self.recording = Some(Recording { writer: w, started: Instant::now() });
+                self.recording = Some(Recording { writer: RecWriter::Lvx2(w), started: Instant::now() });
             }
             Err(e) => self.error("녹화 실패", e.0),
         }
@@ -446,11 +588,31 @@ impl ViewerApp {
             src.set_record_tap(None);
         }
         let secs = rec.started.elapsed().as_secs_f32();
-        let stats = rec.writer.stats.clone();
-        let path = rec.writer.path.clone();
+        let writer = match rec.writer {
+            RecWriter::Lvx2(w) => w,
+            RecWriter::Mcap(r) => {
+                let path = r.path.clone();
+                match r.finish() {
+                    Ok(st) => {
+                        self.record_note = format!(
+                            "저장함: {}\n{secs:.1}초, 점군 {}개 · IMU {}개, {:.1} MB",
+                            path.display(),
+                            st.cloud_messages,
+                            st.imu_messages,
+                            st.bytes as f64 / 1e6
+                        );
+                        self.last_recording = Some(path);
+                    }
+                    Err(e) => self.error("녹화 저장 실패", e),
+                }
+                return;
+            }
+        };
+        let stats = writer.stats.clone();
+        let path = writer.path.clone();
         let sn = self.status.sn.clone();
         let fix: Vec<(usize, &str)> = if sn.is_empty() { vec![] } else { vec![(0, sn.as_str())] };
-        match rec.writer.close_with_sn(&fix) {
+        match writer.close_with_sn(&fix) {
             Ok(()) => {
                 use std::sync::atomic::Ordering::Relaxed;
                 self.record_note = format!(
@@ -463,6 +625,27 @@ impl ViewerApp {
             }
             Err(e) => self.error("녹화 저장 실패", e.0),
         }
+    }
+
+    /// F4: pick an LVX2 file and write it as an MCAP bag (points only) next to the chosen name.
+    fn convert_dialog(&mut self) {
+        let mut d = rfd::FileDialog::new().add_filter("LVX2", &["lvx2"]);
+        let dir = if self.cfg.last_open_dir.is_empty() { PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("recordings") } else { PathBuf::from(&self.cfg.last_open_dir) };
+        if dir.exists() {
+            d = d.set_directory(&dir);
+        }
+        let Some(src) = d.pick_file() else { return };
+        let name = src.with_extension("mcap").file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "out.mcap".into());
+        let mut sd = rfd::FileDialog::new().add_filter("MCAP (ROS 2 bag)", &["mcap"]).set_file_name(name);
+        if let Some(parent) = src.parent() {
+            sd = sd.set_directory(parent);
+        }
+        let Some(dst) = sd.save_file() else { return };
+        self.say(format!("{} 변환 중…", src.display()));
+        self.run_bg(move || rosbag::convert_lvx2(&src, &dst).map(|st| (dst, st)), |app, r| match r {
+            Ok((dst, st)) => app.say(format!("{}에 점군 {}개(점 {}개)를 저장했습니다. {:.1} MB", dst.display(), st.cloud_messages, st.points, st.bytes as f64 / 1e6)),
+            Err(e) => app.error("MCAP 변환 실패", e),
+        });
     }
 
     // ============================================================ export / screenshot
@@ -491,7 +674,7 @@ impl ViewerApp {
     fn finish_screenshot(&mut self, ctx: &egui::Context) -> bool {
         let Some(img) = self.screenshot.lock().unwrap().take() else { return false };
         let Some(path) = self.pending_screenshot.take() else { return true };
-        let view = img.region(&self.view_rect, Some(ctx.pixels_per_point()));
+        let view = if self.start.full_window { (*img).clone() } else { img.region(&self.view_rect, Some(ctx.pixels_per_point())) };
         let [w, h] = view.resolution();
         let rgba: Vec<u8> = view.pixels().iter().flat_map(|c| c.to_array()).collect();
         match image::RgbaImage::from_raw(w as u32, h as u32, rgba).map(|im| im.save(&path)) {
@@ -507,9 +690,30 @@ impl ViewerApp {
             job(self);
         }
         let Some(src) = self.source.as_mut() else { return };
-        let u = src.poll();
-        if !self.paused {
+        let mut u = src.poll();
+        let live = src.is_live();
+        // MCAP gets the raw lidar-frame data, paused or not.
+        if let Some(Recording { writer: RecWriter::Mcap(r), .. }) = &self.recording {
+            r.imu(&u.imu_samples);
             for b in &u.batches {
+                r.points(b);
+            }
+        }
+        let use_deskew = self.cfg.deskew && live;
+        if use_deskew {
+            for s in &u.imu_samples {
+                self.deskew.add_imu(s);
+            }
+        }
+        if !self.paused {
+            let install = self.ext.install.filter(|a| live && !use_deskew && self.cfg.apply_install && !a.is_identity());
+            for b in &mut u.batches {
+                if use_deskew {
+                    self.deskew.apply(b); // before the first IMU sample: points stay as they are
+                }
+                if let Some(a) = install {
+                    a.transform(&mut b.xyz);
+                }
                 render::append_and_stage(&mut self.ring, &self.gpu, &mut self.staged_generation, b);
             }
         }
@@ -552,6 +756,10 @@ impl ViewerApp {
                 "dest": self.status.point_host.map(|h| h.ip.to_string()), "temp_c": self.status.core_temp_c,
             },
             "imu_acc": self.last_imu.map(|i| i.acc),
+            "deskew": self.cfg.deskew,
+            "deskew_yaw_deg": self.deskew.current().map(|q| (q.yaw().to_degrees() * 10.0).round() / 10.0),
+            "ext_read": self.ext.install.is_some(),
+            "diag": self.ext.diag.map(|d| d.0),
             "gl_upload_mb": (self.gpu.lock().unwrap().uploaded_bytes as f64 / 1e5).round() / 10.0,
             "recording": self.last_recording.as_ref().map(|p| p.display().to_string()),
             "gl_error": self.gpu.lock().unwrap().error.clone(),
@@ -567,6 +775,9 @@ impl ViewerApp {
                 }
                 if ui.button("현재 점군 내보내기 (PCD/PLY)…").clicked() {
                     self.export_cloud();
+                }
+                if ui.button("LVX2를 MCAP(ROS 2 bag)으로 변환…").clicked() {
+                    self.convert_dialog();
                 }
                 if ui.button("화면 저장 (PNG)…").clicked() {
                     let name = chrono::Local::now().format("view_%Y%m%d_%H%M%S.png").to_string();
@@ -587,6 +798,9 @@ impl ViewerApp {
                     self.set_work_mode(p::WORK_MODE_IDLE);
                 }
                 ui.separator();
+                if ui.button("장치 설정 읽기").clicked() {
+                    self.read_ext(true);
+                }
                 if ui.button("IP 설정…").clicked() {
                     self.open_ip_dialog();
                 }
@@ -623,6 +837,7 @@ impl ViewerApp {
             self.group_connection(ui);
             self.group_display(ui);
             self.group_status(ui);
+            self.group_settings(ui);
             self.group_record(ui);
             self.group_playback(ui);
         });
@@ -714,6 +929,39 @@ impl ViewerApp {
             });
             ui.checkbox(&mut self.cfg.hide_tagged, "잡음 태그 점 숨기기");
             ui.checkbox(&mut self.grid_visible, "격자 표시");
+            let file = self.mode == Mode::File;
+            let r = ui
+                .add_enabled(!file, egui::Checkbox::new(&mut self.cfg.deskew, "IMU 회전 보정"))
+                .on_hover_text("자이로로 라이다 자세를 따라가며 점을 고정 좌표에 놓습니다. 회전만 보정하고 위치 이동은 보정하지 않습니다.")
+                .on_disabled_hover_text("LVX2 파일에는 IMU 데이터가 없습니다.");
+            if r.changed() {
+                self.ring.clear();
+                self.deskew.reset();
+            }
+            if self.cfg.deskew && !file {
+                ui.horizontal(|ui| {
+                    let txt = match (self.deskew.current(), self.deskew.bias()) {
+                        (None, _) => "IMU 기다리는 중".to_string(),
+                        (Some(q), None) => format!("yaw {:+.1}° · 자이로 바이어스 측정 중", q.yaw().to_degrees()),
+                        (Some(q), Some(b)) if b == [0.0; 3] => format!("yaw {:+.1}° · 시작 때 움직여 바이어스 없음", q.yaw().to_degrees()),
+                        (Some(q), Some(_)) => format!("yaw {:+.1}° · 바이어스 보정됨", q.yaw().to_degrees()),
+                    };
+                    ui.label(RichText::new(txt).small());
+                    if ui.small_button("자세 초기화").clicked() {
+                        self.deskew.reset();
+                        self.ring.clear();
+                    }
+                });
+            }
+            let has_att = self.ext.install.is_some_and(|a| !a.is_identity());
+            if ui
+                .add_enabled(!self.cfg.deskew && !file, egui::Checkbox::new(&mut self.cfg.apply_install, "설치 자세 적용"))
+                .on_hover_text(if has_att { "라이다에 저장된 설치 자세(0x0012)로 점을 옮깁니다." } else { "라이다에 저장된 설치 자세가 없거나 0입니다." })
+                .on_disabled_hover_text("IMU 회전 보정을 켜면 설치 자세는 쓰지 않습니다.")
+                .changed()
+            {
+                self.ring.clear();
+            }
             ui.horizontal(|ui| {
                 let label = if self.paused { "다시 표시" } else { "화면 멈춤" };
                 if ui.button(label).clicked() {
@@ -770,6 +1018,53 @@ impl ViewerApp {
                 row("내부 온도", st.core_temp_c.map(|t| format!("{t:.1} °C (단위 추정)")).unwrap_or("-".into()));
                 row("수신", rates);
                 row("손실 패킷", lost);
+                let ext = &self.ext;
+                let sync = match (ext.time_sync_type, ext.time_offset_ns) {
+                    (Some(0), _) => p::time_sync_text(0),
+                    (Some(t), Some(o)) => format!("{} · 차이 {:.3} ms", p::time_sync_text(t), o as f64 / 1e6),
+                    (Some(t), None) => p::time_sync_text(t),
+                    _ => "-".into(),
+                };
+                ui.label("시간 동기");
+                ui.label(sync);
+                ui.end_row();
+                ui.label("진단");
+                match ext.diag {
+                    Some(d) => {
+                        let w = d.worst();
+                        let color = match w {
+                            0 => ui.visuals().text_color(),
+                            1 => Color32::from_rgb(224, 190, 48),
+                            _ => Color32::from_rgb(230, 80, 70),
+                        };
+                        let detail = if w == 0 {
+                            "정상".to_string()
+                        } else {
+                            d.levels()
+                                .iter()
+                                .zip(p::DIAG_MODULES)
+                                .filter(|(l, _)| **l > 0)
+                                .map(|(l, m)| format!("{m} {}", p::diag_level_text(*l)))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        };
+                        ui.label(RichText::new(detail).color(color));
+                    }
+                    None => {
+                        ui.label("-");
+                    }
+                }
+                ui.end_row();
+                if let Some(codes) = ext.hms.as_ref().filter(|c| !c.is_empty()) {
+                    ui.label("진단 코드");
+                    ui.label(RichText::new(codes.iter().map(|c| format!("{c:08X}")).collect::<Vec<_>>().join(" ")).color(Color32::from_rgb(230, 80, 70)));
+                    ui.end_row();
+                }
+                let mut row = |k: &str, v: String| {
+                    ui.label(k);
+                    ui.label(v);
+                    ui.end_row();
+                };
                 if let Some(i) = self.last_imu {
                     let a = i.acc;
                     let mag = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
@@ -783,9 +1078,137 @@ impl ViewerApp {
         });
     }
 
+    fn group_settings(&mut self, ui: &mut egui::Ui) {
+        // closed by default (the panel is long); open in self-test runs so screenshots show it
+        egui::CollapsingHeader::new(RichText::new("장치 설정").strong()).default_open(self.selftest.is_some()).show(ui, |ui| {
+            let connected = self.control.is_some();
+            ui.horizontal(|ui| {
+                if ui.add_enabled(connected, egui::Button::new("읽기")).clicked() {
+                    self.read_ext(true);
+                }
+                if ui.add_enabled(connected && self.ext != ExtSettings::default(), egui::Button::new("적용…")).clicked() {
+                    self.review_ext();
+                }
+                if ui.add_enabled(self.ext_form != self.ext, egui::Button::new("되돌리기")).clicked() {
+                    self.ext_form = self.ext.clone();
+                }
+            });
+            if !connected {
+                ui.label("라이다나 가상 라이다에 연결하면 쓸 수 있습니다.");
+                return;
+            }
+            let f = &mut self.ext_form;
+            let na = |ui: &mut egui::Ui| {
+                ui.label(RichText::new("값 없음").weak());
+            };
+            egui::Grid::new("ext").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+                ui.label("설치 자세");
+                match &mut f.install {
+                    Some(a) => {
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.add(egui::DragValue::new(&mut a.roll_deg).speed(0.1).range(-180.0..=180.0).prefix("roll ").suffix("°"));
+                                ui.add(egui::DragValue::new(&mut a.pitch_deg).speed(0.1).range(-180.0..=180.0).prefix("pitch ").suffix("°"));
+                                ui.add(egui::DragValue::new(&mut a.yaw_deg).speed(0.1).range(-180.0..=180.0).prefix("yaw ").suffix("°"));
+                            });
+                            ui.horizontal(|ui| {
+                                ui.add(egui::DragValue::new(&mut a.x_mm).speed(1).prefix("x ").suffix(" mm"));
+                                ui.add(egui::DragValue::new(&mut a.y_mm).speed(1).prefix("y ").suffix(" mm"));
+                                ui.add(egui::DragValue::new(&mut a.z_mm).speed(1).prefix("z ").suffix(" mm"));
+                            });
+                        });
+                    }
+                    None => na(ui),
+                }
+                ui.end_row();
+                for i in 0..2 {
+                    ui.label(format!("FOV 영역 {i}"));
+                    let bit = 1u8 << i;
+                    match (&mut f.fov[i], f.fov_en.as_mut()) {
+                        (Some(w), Some(en)) => {
+                            ui.vertical(|ui| {
+                                let mut on = *en & bit != 0;
+                                if ui.checkbox(&mut on, "사용").changed() {
+                                    *en = if on { *en | bit } else { *en & !bit };
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::DragValue::new(&mut w.yaw_start).range(0..=359).prefix("yaw ").suffix("°"));
+                                    ui.label("~");
+                                    ui.add(egui::DragValue::new(&mut w.yaw_stop).range(0..=359).suffix("°"));
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::DragValue::new(&mut w.pitch_start).range(-9..=59).prefix("pitch ").suffix("°"));
+                                    ui.label("~");
+                                    ui.add(egui::DragValue::new(&mut w.pitch_stop).range(-9..=59).suffix("°"));
+                                });
+                            });
+                        }
+                        _ => na(ui),
+                    }
+                    ui.end_row();
+                }
+                ui.label("감지 모드");
+                match &mut f.detect_mode {
+                    Some(m) => {
+                        egui::ComboBox::from_id_salt("detect").selected_text(detect_mode_text(*m)).show_ui(ui, |ui| {
+                            ui.selectable_value(m, 0, "보통");
+                            ui.selectable_value(m, 1, "민감 (어두운 물체에 강함, 잡음 약간 증가)");
+                        });
+                    }
+                    None => na(ui),
+                }
+                ui.end_row();
+                ui.label("GPS 시간 역행");
+                match &mut f.time_filter {
+                    Some(v) => {
+                        let mut on = *v != 0;
+                        if ui.checkbox(&mut on, "거르기").changed() {
+                            *v = on as u8;
+                        }
+                    }
+                    None => na(ui),
+                }
+                ui.end_row();
+                ui.label("IMU");
+                match &mut f.imu_cfg {
+                    Some(c) => {
+                        ui.horizontal(|ui| {
+                            let pick = |ui: &mut egui::Ui, id: &str, v: &mut u8, list: &[&str]| {
+                                egui::ComboBox::from_id_salt(id).width(80.0).selected_text(list.get(*v as usize).copied().unwrap_or("?")).show_ui(ui, |ui| {
+                                    for (i, l) in list.iter().enumerate() {
+                                        ui.selectable_value(v, i as u8, *l);
+                                    }
+                                });
+                            };
+                            pick(ui, "imu_rate", &mut c.rate, &p::IMU_RATES);
+                            pick(ui, "imu_acc", &mut c.accel_range, &p::IMU_ACCEL_RANGES);
+                            pick(ui, "imu_gyro", &mut c.gyro_range, &p::IMU_GYRO_RANGES);
+                        });
+                    }
+                    None => na(ui),
+                }
+                ui.end_row();
+            });
+            if !self.ext.missing.is_empty() {
+                let keys = self.ext.missing.iter().map(|k| format!("0x{k:04X}")).collect::<Vec<_>>().join(", ");
+                ui.label(RichText::new(format!("이 펌웨어가 답하지 않은 키: {keys}")).weak());
+            }
+        });
+    }
+
     fn group_record(&mut self, ui: &mut egui::Ui) {
         egui::CollapsingHeader::new(RichText::new("녹화").strong()).default_open(true).show(ui, |ui| {
             let live = self.source.as_ref().is_some_and(|s| s.is_live());
+            ui.horizontal(|ui| {
+                ui.label("형식");
+                let cur = if self.cfg.record_format == "mcap" { "MCAP (ROS 2 bag)" } else { "LVX2" };
+                ui.add_enabled_ui(self.recording.is_none(), |ui| {
+                    egui::ComboBox::from_id_salt("recfmt").selected_text(cur).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.cfg.record_format, "lvx2".to_string(), "LVX2");
+                        ui.selectable_value(&mut self.cfg.record_format, "mcap".to_string(), "MCAP (ROS 2 bag)");
+                    });
+                });
+            });
             let label = if self.recording.is_some() { "녹화 중지" } else { "녹화 시작" };
             if ui.add_enabled(live || self.recording.is_some(), egui::Button::new(label)).clicked() {
                 if self.recording.is_some() {
@@ -796,7 +1219,20 @@ impl ViewerApp {
             }
             if let Some(r) = &self.recording {
                 use std::sync::atomic::Ordering::Relaxed;
-                ui.label(format!("녹화 중 {:.0}초 · {:.1} MB", r.started.elapsed().as_secs_f32(), r.writer.stats.bytes.load(Relaxed) as f64 / 1e6));
+                let secs = r.started.elapsed().as_secs_f32();
+                ui.label(match &r.writer {
+                    RecWriter::Lvx2(w) => format!("녹화 중 {secs:.0}초 · {:.1} MB", w.stats.bytes.load(Relaxed) as f64 / 1e6),
+                    RecWriter::Mcap(m) => {
+                        let st = m.counters.snapshot();
+                        format!("녹화 중 {secs:.0}초 · 점군 {}개 · IMU {}개 · {:.1} MB", st.cloud_messages, st.imu_messages, st.bytes as f64 / 1e6)
+                    }
+                });
+            } else if self.record_note.is_empty() {
+                ui.label(if self.cfg.record_format == "mcap" {
+                    "/livox/lidar(PointCloud2)와 /livox/imu(Imu)를 MCAP으로 저장합니다"
+                } else {
+                    "LVX2 형식으로 저장합니다"
+                });
             } else {
                 ui.label(&self.record_note);
             }
@@ -959,6 +1395,30 @@ impl ViewerApp {
                     self.reboot();
                 }
                 Dialog::RebootConfirm
+            }
+            Dialog::ExtConfirm(changes) => {
+                let mut apply = false;
+                modal("extc").show(ctx, |ui| {
+                    ui.heading("장치 설정 적용 확인");
+                    ui.label("다음 값을 라이다에 씁니다.");
+                    for (_, _, line) in &changes {
+                        ui.label(format!("• {line}"));
+                    }
+                    ui.label(RichText::new("라이다가 값을 바로 저장합니다. FOV를 좁히면 영역 밖의 점이 들어오지 않습니다.").color(Color32::from_rgb(224, 160, 48)));
+                    ui.horizontal(|ui| {
+                        if ui.button("적용").clicked() {
+                            apply = true;
+                            keep = false;
+                        }
+                        if ui.button("취소").clicked() {
+                            keep = false;
+                        }
+                    });
+                });
+                if apply {
+                    self.apply_ext(changes.clone());
+                }
+                Dialog::ExtConfirm(changes)
             }
             Dialog::IpEdit(mut f) => {
                 let mut err = None;

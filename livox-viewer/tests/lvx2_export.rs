@@ -123,3 +123,37 @@ fn pcd_ply_roundtrip() {
     let head = String::from_utf8_lossy(&head[..200]);
     assert!(head.contains(&format!("POINTS {}", b.len())) && head.contains("DATA binary"));
 }
+
+#[test]
+fn lvx2_to_mcap_keeps_every_point() {
+    use livox_viewer::rosbag;
+    let pkts = sim_packets(520); // ~250 ms
+    let path = tmp("conv.lvx2");
+    let mut dev = Lvx2Device::new("X", 1);
+    dev.extrinsic_enable = true; // conversion must ignore it (lidar frame)
+    dev.rpy_deg = [0.0, 0.0, 90.0];
+    let w = Lvx2Writer::create(&path, &[dev]).unwrap();
+    for pk in &pkts {
+        w.add_packet(1, pk.clone());
+    }
+    w.close().unwrap();
+    let out = tmp("conv.mcap");
+    let st = rosbag::convert_lvx2(&path, &out).unwrap();
+    let (raw, _) = p::decode_point_packets(pkts.iter().map(|v| v.as_slice()));
+    assert_eq!(st.points, raw.len() as u64);
+    assert_eq!(st.imu_messages, 0);
+    let bytes = std::fs::read(&out).unwrap();
+    let mut got: Vec<[f32; 3]> = Vec::new();
+    let mut n = 0;
+    for m in mcap::MessageStream::new(&bytes).unwrap() {
+        let m = m.unwrap();
+        assert_eq!(m.channel.topic, rosbag::POINTS_TOPIC);
+        let c = rosbag::decode_pointcloud2(&m.data).unwrap();
+        assert_eq!(m.log_time, c.stamp_ns);
+        got.extend(c.xyz);
+        n += 1;
+    }
+    assert_eq!(n as u64, st.cloud_messages);
+    assert!((3..=4).contains(&n), "{n} messages for ~250 ms"); // 100 ms frames
+    assert_eq!(got, raw.xyz); // lidar frame, same order
+}

@@ -68,13 +68,7 @@ impl Lvx2Device {
 
     /// R = Rz(yaw) * Ry(pitch) * Rx(roll), row-major.
     pub fn rotation(&self) -> [[f32; 3]; 3] {
-        let [r, pch, y] = self.rpy_deg.map(f32::to_radians);
-        let (sr, cr, sp, cp, sy, cy) = (r.sin(), r.cos(), pch.sin(), pch.cos(), y.sin(), y.cos());
-        [
-            [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
-            [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
-            [-sp, cp * sr, cp * cr],
-        ]
+        p::rpy_matrix(self.rpy_deg[0], self.rpy_deg[1], self.rpy_deg[2])
     }
 }
 
@@ -228,10 +222,24 @@ impl Lvx2Reader {
 
     /// All points of a frame in metres, extrinsics applied where enabled.
     pub fn decode_frame(&self, frame: &Frame) -> PointBatch {
+        self.decode_frame_with(frame, true)
+    }
+
+    /// Points of a frame in the lidar's own frame (no extrinsics), for export to other tools.
+    pub fn decode_frame_raw(&self, frame: &Frame) -> PointBatch {
+        self.decode_frame_with(frame, false)
+    }
+
+    fn decode_frame_with(&self, frame: &Frame, extrinsics: bool) -> PointBatch {
         let mut out = PointBatch::with_capacity(frame.packages.len() * 96);
         for pk in &frame.packages {
             let start = out.len();
-            p::decode_records(pk.data_type, &pk.points, pk.dot_num(), pk.timestamp as f64 * 1e-9, &mut out);
+            let n = pk.dot_num();
+            let step = p::point_step_s(p::MID360_TIME_INTERVAL, n);
+            p::decode_records(pk.data_type, &pk.points, n, pk.timestamp as f64 * 1e-9, step, &mut out);
+            if !extrinsics {
+                continue;
+            }
             if let Some(dev) = self.devices.iter().find(|d| d.lidar_id == pk.lidar_id && d.extrinsic_enable) {
                 let r = dev.rotation();
                 let t = dev.xyz_m;

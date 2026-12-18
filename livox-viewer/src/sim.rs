@@ -40,9 +40,80 @@ impl Rng {
     }
 }
 
+/// Seconds between two points at the Mid-360's 200 000 points/s.
+pub const POINT_STEP_S: f64 = 5e-6;
+
+/// A scan pattern table: one (azimuth, elevation) per point in firing order, radians.
+/// Loaded from Livox's livox_laser_simulation `scan_mode/*.csv` (Time/s, Azimuth/deg, Zenith/deg).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScanPattern {
+    pub az: Vec<f32>,
+    pub el: Vec<f32>,
+}
+
+impl ScanPattern {
+    /// Zenith is read as the angle from +Z, so elevation = 90 deg - zenith. Lines that are not
+    /// three numbers (the header) are skipped.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let (mut az, mut el) = (Vec::new(), Vec::new());
+        for line in text.lines() {
+            let mut cols = line.split(',').map(str::trim);
+            let (Some(_t), Some(a), Some(z)) = (cols.next(), cols.next(), cols.next()) else { continue };
+            let (Ok(a), Ok(z)) = (a.parse::<f32>(), z.parse::<f32>()) else { continue };
+            az.push(a.to_radians());
+            el.push((90.0 - z).to_radians());
+        }
+        if az.is_empty() {
+            return Err("스캔 패턴 CSV에 읽을 수 있는 줄이 없습니다 (시간, 방위각, 천정각 열이 필요합니다)".into());
+        }
+        Ok(Self { az, el })
+    }
+
+    pub fn load(path: &std::path::Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("스캔 패턴 파일 {}을 읽을 수 없습니다: {e}", path.display()))?;
+        Self::parse(&text)
+    }
+
+    pub fn len(&self) -> usize {
+        self.az.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.az.is_empty()
+    }
+
+    /// Lowest and highest elevation, degrees.
+    pub fn elevation_range_deg(&self) -> (f32, f32) {
+        let lo = self.el.iter().cloned().fold(f32::INFINITY, f32::min).to_degrees();
+        let hi = self.el.iter().cloned().fold(f32::NEG_INFINITY, f32::max).to_degrees();
+        (lo, hi)
+    }
+
+    /// A note when the table does not look like a Mid-360 (elevation -7..52 deg, 5 deg slack):
+    /// most likely the zenith column means something else in that file.
+    pub fn warning(&self) -> Option<String> {
+        let (lo, hi) = self.elevation_range_deg();
+        (lo < -12.0 || hi > 57.0).then(|| format!("스캔 패턴의 고각 범위가 {lo:.1}~{hi:.1}도로 Mid-360(-7~52도)과 다릅니다. 천정각 해석을 확인하세요."))
+    }
+}
+
 pub struct Scene {
     k: u64,
     rng: Rng,
+    pattern: Option<Arc<ScanPattern>>,
+    /// The sensor turns about its Z axis at this rate (F3 test motion).
+    rotate_rad_s: f64,
+    /// Enabled FOV windows (sensor frame); all None = the whole FOV.
+    fov: [Option<p::FovCfg>; 2],
+}
+
+/// Is (azimuth, elevation) in radians inside an FOV window? yaw may wrap past 360.
+pub fn in_fov(w: &p::FovCfg, az: f64, el: f64) -> bool {
+    let yaw = az.to_degrees().rem_euclid(360.0);
+    let pitch = el.to_degrees();
+    let (a, b) = (w.yaw_start as f64, w.yaw_stop as f64);
+    let yaw_in = if a <= b { yaw >= a && yaw <= b } else { yaw >= a || yaw <= b };
+    yaw_in && pitch >= w.pitch_start as f64 && pitch <= w.pitch_stop as f64
 }
 
 fn ray_box_inside(d: [f32; 3]) -> (f32, usize, bool) {
@@ -97,17 +168,63 @@ fn ray_cylinder_z(d: [f32; 3], cx: f32, cy: f32, r: f32, z0: f32, z1: f32) -> f3
 
 impl Scene {
     pub fn new(seed: u64) -> Self {
-        Self { k: 0, rng: Rng::new(seed) }
+        Self { k: 0, rng: Rng::new(seed), pattern: None, rotate_rad_s: 0.0, fov: [None, None] }
     }
 
+    /// Fire along a real scan pattern table instead of the golden-ratio sequence.
+    pub fn with_pattern(mut self, pattern: Option<Arc<ScanPattern>>) -> Self {
+        self.pattern = pattern.filter(|p| !p.is_empty());
+        self
+    }
+
+    /// The sensor turns about Z at `dps` degrees per second; points stay in the sensor frame.
+    pub fn with_rotation(mut self, dps: f32) -> Self {
+        self.rotate_rad_s = (dps as f64).to_radians();
+        self
+    }
+
+    pub fn set_fov(&mut self, windows: [Option<p::FovCfg>; 2]) {
+        self.fov = windows;
+    }
+
+    /// Sensor-frame firing direction of point k: (azimuth, elevation), radians.
+    fn direction(&self, k: u64) -> (f64, f64) {
+        match &self.pattern {
+            Some(p) => {
+                let i = (k % p.len() as u64) as usize;
+                (p.az[i] as f64, p.el[i] as f64)
+            }
+            None => {
+                let k = k as f64;
+                let az = std::f64::consts::TAU * ((k * 0.618_033_988_749_894_9) % 1.0);
+                let el = (-7.0 + 59.0 * ((k * 0.754_877_666_246_692_7) % 1.0)).to_radians(); // FOV -7..52 deg
+                (az, el)
+            }
+        }
+    }
+
+    /// `n` points on the sensor's own clock (5 us apart).
     pub fn next_points(&mut self, n: usize) -> Vec<RawPoint> {
+        let t = self.k as f64 * POINT_STEP_S;
+        self.next_points_at(n, t, POINT_STEP_S)
+    }
+
+    /// `n` points, point i fired at `t0 + i * step` seconds (only matters when rotating).
+    pub fn next_points_at(&mut self, n: usize, t0: f64, step: f64) -> Vec<RawPoint> {
         let mut out = Vec::with_capacity(n);
-        for _ in 0..n {
-            let k = self.k as f64;
+        for i in 0..n {
+            let (az, el) = self.direction(self.k);
             self.k += 1;
-            let az = std::f64::consts::TAU * ((k * 0.618_033_988_749_894_9) % 1.0);
-            let el = (-7.0 + 59.0 * ((k * 0.754_877_666_246_692_7) % 1.0)).to_radians(); // FOV -7..52 deg
-            let d = [(el.cos() * az.cos()) as f32, (el.cos() * az.sin()) as f32, el.sin() as f32];
+            if self.fov.iter().any(Option::is_some) && !self.fov.iter().flatten().any(|w| in_fov(w, az, el)) {
+                out.push(RawPoint::default()); // outside the FOV windows: depth 0
+                continue;
+            }
+            let ds = [el.cos() * az.cos(), el.cos() * az.sin(), el.sin()];
+            // World direction = Rz(yaw) * sensor direction; the room stays still.
+            let yaw = self.rotate_rad_s * (t0 + i as f64 * step);
+            let (sy, cy) = yaw.sin_cos();
+            let d = [(cy * ds[0] - sy * ds[1]) as f32, (sy * ds[0] + cy * ds[1]) as f32, ds[2] as f32];
+            let ds = ds.map(|v| v as f32);
             let (t_room, axis, positive) = ray_box_inside(d);
             let mut t = t_room;
             let mut refl: i32 = if axis == 2 { if positive { 20 } else { 35 } } else { 60 };
@@ -128,6 +245,7 @@ impl Scene {
                 out.push(RawPoint::default()); // no return
                 continue;
             }
+            let hit = [ds[0] * t, ds[1] * t, ds[2] * t]; // back in the sensor frame
             let mut xyz = [hit[0] + 0.008 * self.rng.normal(), hit[1] + 0.008 * self.rng.normal(), hit[2] + 0.008 * self.rng.normal()];
             let mut tag = 0u8;
             if self.rng.uniform() < 0.02 {
@@ -159,6 +277,47 @@ struct SimState {
     work_state: u8,
     reboots: u32,
     paused_until: Instant,
+    /// Writable F1 keys, stored as sent (install attitude, FOV, detect mode, ...).
+    ext: Vec<(u16, Vec<u8>)>,
+}
+
+impl SimState {
+    fn ext(&self, key: u16) -> Option<&[u8]> {
+        p::kv_get(&self.ext, key)
+    }
+    fn set_ext(&mut self, key: u16, v: Vec<u8>) {
+        match self.ext.iter_mut().find(|(k, _)| *k == key) {
+            Some(slot) => slot.1 = v,
+            None => self.ext.push((key, v)),
+        }
+    }
+    /// The FOV windows the scene should honour.
+    fn fov_windows(&self) -> [Option<p::FovCfg>; 2] {
+        let en = self.ext(p::KEY_FOV_CFG_EN).and_then(|v| v.first().copied()).unwrap_or(0);
+        let w = |bit: u8, key: u16| if en & bit != 0 { self.ext(key).and_then(p::FovCfg::decode) } else { None };
+        [w(1, p::KEY_FOV_CFG0), w(2, p::KEY_FOV_CFG1)]
+    }
+}
+
+fn default_ext() -> Vec<(u16, Vec<u8>)> {
+    vec![
+        (p::KEY_INSTALL_ATTITUDE, p::InstallAttitude::default().encode()),
+        (p::KEY_FOV_CFG0, p::FovCfg::default().encode()),
+        (p::KEY_FOV_CFG1, p::FovCfg::default().encode()),
+        (p::KEY_FOV_CFG_EN, vec![0]),
+        (p::KEY_DETECT_MODE, vec![0]),
+        (p::KEY_TIME_FILTER, vec![0]),
+        (p::KEY_IMU_SENSOR_CFG, p::ImuSensorCfg::default().encode()),
+    ]
+}
+
+/// How the simulator behaves beyond the defaults.
+#[derive(Clone, Default)]
+pub struct SimOptions {
+    /// Real scan pattern table (F2); None = golden-ratio pattern.
+    pub pattern: Option<Arc<ScanPattern>>,
+    /// Turn the sensor about Z at this many degrees per second (F3 test motion).
+    pub rotate_dps: f32,
 }
 
 pub struct FakeLidar {
@@ -176,6 +335,10 @@ impl FakeLidar {
     }
 
     pub fn start_on(bind_ip: Ipv4Addr, host_ip: Ipv4Addr) -> std::io::Result<Self> {
+        Self::start_with(bind_ip, host_ip, SimOptions::default())
+    }
+
+    pub fn start_with(bind_ip: Ipv4Addr, host_ip: Ipv4Addr, opts: SimOptions) -> std::io::Result<Self> {
         let sn = "SIM360000000001".to_string();
         let disc = UdpSocket::bind((bind_ip, p::DISCOVERY_PORT))?;
         let cmd = UdpSocket::bind((bind_ip, p::LIDAR_CMD_PORT))?;
@@ -193,6 +356,7 @@ impl FakeLidar {
             work_state: 1,
             reboots: 0,
             paused_until: Instant::now(),
+            ext: default_ext(),
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let packets_sent = Arc::new(AtomicU64::new(0));
@@ -204,7 +368,7 @@ impl FakeLidar {
         }
         {
             let (st, stop, sn, sent) = (state.clone(), stop.clone(), sn.clone(), packets_sent.clone());
-            threads.push(std::thread::spawn(move || stream(out, &st, &stop, &sn, &sent, t0)));
+            threads.push(std::thread::spawn(move || stream(out, &st, &stop, &sn, &sent, t0, opts)));
         }
         Ok(Self { sn, state, stop, threads, packets_sent })
     }
@@ -253,6 +417,15 @@ fn params(st: &SimState, sn: &str, t0: Instant) -> Vec<(u16, Vec<u8>)> {
         (p::KEY_CORE_TEMP, temp.to_le_bytes().to_vec()),
         (p::KEY_POWERUP_CNT, (1 + st.reboots).to_le_bytes().to_vec()),
     ]
+    .into_iter()
+    .chain(st.ext.iter().cloned())
+    .chain([
+        (p::KEY_TIME_SYNC_TYPE, vec![0]),
+        (p::KEY_TIME_OFFSET, 0i64.to_le_bytes().to_vec()),
+        (p::KEY_DIAG_STATUS, 0u16.to_le_bytes().to_vec()),
+        (p::KEY_HMS_CODE, vec![0; 32]),
+    ])
+    .collect()
 }
 
 fn apply(st: &mut SimState, kv: &[(u16, Vec<u8>)]) -> (u8, u16) {
@@ -277,6 +450,30 @@ fn apply(st: &mut SimState, kv: &[(u16, Vec<u8>)]) -> (u8, u16) {
                     _ => st.imu_host = h,
                 }
             }
+            p::KEY_INSTALL_ATTITUDE => {
+                if v.len() != p::InstallAttitude::LEN {
+                    return (0x23, *k);
+                }
+                st.set_ext(*k, v.clone());
+            }
+            p::KEY_FOV_CFG0 | p::KEY_FOV_CFG1 => match p::FovCfg::decode(v) {
+                Some(c) if v.len() == p::FovCfg::LEN && c.validate().is_ok() => st.set_ext(*k, v.clone()),
+                Some(_) if v.len() == p::FovCfg::LEN => return (0x03, *k),
+                _ => return (0x23, *k),
+            },
+            p::KEY_FOV_CFG_EN | p::KEY_DETECT_MODE | p::KEY_TIME_FILTER => {
+                let max = if *k == p::KEY_FOV_CFG_EN { 3 } else { 1 };
+                match v.as_slice() {
+                    [x] if *x <= max => st.set_ext(*k, v.clone()),
+                    [_] => return (0x03, *k),
+                    _ => return (0x23, *k),
+                }
+            }
+            p::KEY_IMU_SENSOR_CFG => match p::ImuSensorCfg::decode(v) {
+                Some(c) if v.len() == 3 && c.valid() => st.set_ext(*k, v.clone()),
+                Some(_) if v.len() == 3 => return (0x03, *k),
+                _ => return (0x23, *k),
+            },
             k if k >= 0x8000 => return (0x22, k),
             k => return (0x20, k),
         }
@@ -334,8 +531,10 @@ fn serve(sock: UdpSocket, is_disc: bool, st: &Mutex<SimState>, stop: &AtomicBool
     }
 }
 
-fn stream(out: UdpSocket, st: &Mutex<SimState>, stop: &AtomicBool, sn: &str, sent_total: &AtomicU64, t0: Instant) {
-    let mut scene = Scene::new(1);
+fn stream(out: UdpSocket, st: &Mutex<SimState>, stop: &AtomicBool, sn: &str, sent_total: &AtomicU64, t0: Instant, opts: SimOptions) {
+    let mut scene = Scene::new(1).with_pattern(opts.pattern.clone()).with_rotation(opts.rotate_dps);
+    let rot = (opts.rotate_dps as f64).to_radians() as f32;
+    let step = p::point_step_s(p::MID360_TIME_INTERVAL, POINTS_PER_PACKET);
     let start = Instant::now();
     let mut sent: u64 = 0;
     let mut imu_sent: u64 = 0;
@@ -346,6 +545,7 @@ fn stream(out: UdpSocket, st: &Mutex<SimState>, stop: &AtomicBool, sn: &str, sen
         let ts = t0.elapsed().as_nanos() as u64;
         let (running, point_dest, imu_dest, push_dest, push) = {
             let s = st.lock().unwrap();
+            scene.set_fov(s.fov_windows());
             let push = (now >= next_push).then(|| p::build_frame(p::CMD_PUSH, &p::encode_kv(&params(&s, sn, t0)), 0, p::CMD_TYPE_REQ, p::SENDER_LIDAR));
             (
                 now >= s.paused_until && s.work_mode == p::WORK_MODE_SAMPLING,
@@ -366,21 +566,70 @@ fn stream(out: UdpSocket, st: &Mutex<SimState>, stop: &AtomicBool, sn: &str, sen
         }
         let n_pk = (due - sent).min(200) as usize;
         if n_pk > 0 {
-            let pts = scene.next_points(n_pk * POINTS_PER_PACKET);
-            for (i, chunk) in pts.chunks(POINTS_PER_PACKET).enumerate() {
+            for i in 0..n_pk {
                 let t = ts.saturating_sub((n_pk - 1 - i) as u64 * 480_000);
-                let _ = out.send_to(&p::build_point_packet(chunk, udp_cnt, t, false), point_dest);
+                let chunk = scene.next_points_at(POINTS_PER_PACKET, t as f64 * 1e-9, step);
+                let _ = out.send_to(&p::build_point_packet(&chunk, udp_cnt, t, false), point_dest);
                 udp_cnt = udp_cnt.wrapping_add(1);
             }
             sent += n_pk as u64;
             sent_total.fetch_add(n_pk as u64, Ordering::Relaxed);
         }
+        // 200 Hz IMU, one packet per 5 ms tick, stamped on that tick (the loop wakes every ~2 ms).
         let imu_due = (elapsed * 200.0) as u64;
-        if running && imu_due > imu_sent {
-            let w = (elapsed * 2.0).sin() as f32;
-            let _ = out.send_to(&p::build_imu_packet([0.002 * w, -0.001, 0.0005], [0.01 * w, -0.005, 1.0], ts), imu_dest);
+        if running {
+            let offset = t0.elapsed().as_secs_f64() - elapsed; // stream start on the t0 clock
+            for j in imu_sent.max(imu_due.saturating_sub(10))..imu_due {
+                let te = j as f64 / 200.0;
+                let w = (te * 2.0).sin() as f32;
+                let ts_j = ((te + offset) * 1e9) as u64;
+                let _ = out.send_to(&p::build_imu_packet([0.002 * w, -0.001, 0.0005 + rot], [0.01 * w, -0.005, 1.0], ts_j), imu_dest);
+            }
         }
         imu_sent = imu_due;
         std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_pattern_csv() {
+        // rays chosen to hit walls (not the open roof or the doorway)
+        let text = "Time/s,Azimuth/deg,Zenith/deg\n0.000000,10.0,90.0\n0.000005,90.0,80.0\nbad,line\n0.000010,180.0,97.0\n";
+        let pat = ScanPattern::parse(text).unwrap();
+        assert_eq!(pat.len(), 3);
+        assert!((pat.az[1] - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+        assert!((pat.el[1] - 10f32.to_radians()).abs() < 1e-6);
+        let (lo, hi) = pat.elevation_range_deg();
+        assert!((lo + 7.0).abs() < 1e-4 && (hi - 10.0).abs() < 1e-4);
+        assert!(pat.warning().is_none());
+        assert!(ScanPattern::parse("0,0,150\n").unwrap().warning().is_some()); // elevation -60
+        assert!(ScanPattern::parse("Time/s,Azimuth/deg,Zenith/deg\n").is_err());
+        assert!(ScanPattern::load(std::path::Path::new("no/such/mid360.csv")).is_err());
+
+        // the scene walks the table in order and wraps around
+        let mut s = Scene::new(1).with_pattern(Some(Arc::new(pat)));
+        let pts = s.next_points(6);
+        let dir = |q: &RawPoint| (q.y as f32).atan2(q.x as f32).to_degrees();
+        assert!((dir(&pts[0]) - 10.0).abs() < 1.0 && (dir(&pts[3]) - 10.0).abs() < 1.0, "{pts:?}");
+        assert!((dir(&pts[1]) - 90.0).abs() < 1.0 && (dir(&pts[4]) - 90.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn fov_window_wraps() {
+        let w = p::FovCfg { yaw_start: 300, yaw_stop: 30, pitch_start: 0, pitch_stop: 20 };
+        let r = |d: f64| d.to_radians();
+        assert!(in_fov(&w, r(350.0), r(10.0)) && in_fov(&w, r(-10.0), r(10.0)) && in_fov(&w, r(20.0), r(0.0)));
+        assert!(!in_fov(&w, r(100.0), r(10.0)) && !in_fov(&w, r(0.0), r(25.0)));
+    }
+
+    #[test]
+    fn rotation_off_keeps_old_scene() {
+        let a = Scene::new(3).next_points(500);
+        let b = Scene::new(3).with_rotation(0.0).next_points_at(500, 123.0, 5e-6);
+        assert_eq!(a, b);
     }
 }
