@@ -16,7 +16,11 @@ fn main() {
         e.1 = e.1.min(m.log_time);
         e.2 = e.2.max(m.log_time);
         if m.channel.topic == livox_viewer::rosbag::POINTS_TOPIC {
-            points += livox_viewer::rosbag::decode_pointcloud2(&m.data).map(|c| c.width as u64).unwrap_or(0);
+            points += if m.channel.schema.as_ref().is_some_and(|s| s.name.ends_with("CustomMsg")) {
+                livox_viewer::rosbag::decode_custom_msg(&m.data).map(|(_, p)| p.len() as u64).unwrap_or(0)
+            } else {
+                livox_viewer::rosbag::decode_pointcloud2(&m.data).map(|c| c.width as u64).unwrap_or(0)
+            };
         } else if let Some((_, _, a)) = livox_viewer::rosbag::decode_imu(&m.data) {
             acc_z.push(a[2]);
         }

@@ -14,6 +14,8 @@
 //!   --deskew                       IMU rotation compensation on (F3)
 //!   --record-format lvx2|mcap      format used by recording (F4)
 //!   --convert IN.lvx2 OUT.mcap     convert and exit, no window (F4)
+//!   --mcap-points pointcloud2|custom   /livox/lidar as PointCloud2 or Livox CustomMsg (F6)
+//!   --ground off|dim|hide          ground points shown normally, grey, or hidden (F5)
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::path::PathBuf;
@@ -31,6 +33,9 @@ fn main() -> eframe::Result {
     let mut sim_rotate: Option<f32> = None;
     let mut deskew = false;
     let mut record_format: Option<String> = None;
+    let mut convert_args: Option<(PathBuf, PathBuf)> = None;
+    let mut mcap_points: Option<String> = None;
+    let mut ground: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut val = || args.next().unwrap_or_else(|| usage(&format!("{a}에 값이 필요합니다")));
@@ -53,10 +58,9 @@ fn main() -> eframe::Result {
             "--sim-rotate" => sim_rotate = val().parse().ok(),
             "--deskew" => deskew = true,
             "--record-format" => record_format = Some(val()),
-            "--convert" => {
-                let (src, dst) = (PathBuf::from(val()), PathBuf::from(val()));
-                convert(&src, &dst);
-            }
+            "--convert" => convert_args = Some((PathBuf::from(val()), PathBuf::from(val()))),
+            "--mcap-points" => mcap_points = Some(val()),
+            "--ground" => ground = Some(val()),
             "-h" | "--help" => usage(""),
             other => usage(&format!("알 수 없는 옵션: {other}")),
         }
@@ -84,6 +88,21 @@ fn main() -> eframe::Result {
         }
         cfg.record_format = f;
     }
+    if let Some(m) = mcap_points {
+        if m != "pointcloud2" && m != "custom" {
+            usage("--mcap-points는 pointcloud2 또는 custom입니다");
+        }
+        cfg.mcap_points = m;
+    }
+    if let Some(g) = ground {
+        if !["off", "dim", "hide"].contains(&g.as_str()) {
+            usage("--ground는 off, dim, hide 중 하나입니다");
+        }
+        cfg.ground_mode = g;
+    }
+    if let Some((src, dst)) = convert_args {
+        convert(&src, &dst, cfg.points_format());
+    }
     // Test runs never overwrite the user's settings.
     let save_path = if start.after_s.is_some() { None } else { Some(path) };
 
@@ -102,10 +121,10 @@ fn main() -> eframe::Result {
 }
 
 /// LVX2 -> MCAP without opening a window. Exits the process.
-fn convert(src: &std::path::Path, dst: &std::path::Path) -> ! {
-    match livox_viewer::rosbag::convert_lvx2(src, dst) {
+fn convert(src: &std::path::Path, dst: &std::path::Path, format: livox_viewer::rosbag::PointsFormat) -> ! {
+    match livox_viewer::rosbag::convert_lvx2(src, dst, format) {
         Ok(st) => {
-            println!("{}: PointCloud2 {}개, 점 {}개, {:.1} MB", dst.display(), st.cloud_messages, st.points, st.bytes as f64 / 1e6);
+            println!("{}: {} {}개, 점 {}개, {:.1} MB", dst.display(), format.schema_name(), st.cloud_messages, st.points, st.bytes as f64 / 1e6);
             std::process::exit(0)
         }
         Err(e) => {
@@ -121,7 +140,7 @@ fn usage(err: &str) -> ! {
     }
     eprintln!("사용법: livox-viewer [--sim | --live | --file X.lvx2] [--config PATH] [--window SEC] [--color NAME]");
     eprintln!("        확장: --sim-pattern CSV --sim-rotate DPS --deskew --record-format lvx2|mcap");
-    eprintln!("        변환: --convert IN.lvx2 OUT.mcap");
+    eprintln!("        변환: --convert IN.lvx2 OUT.mcap [--mcap-points custom]   바닥: --ground off|dim|hide");
     eprintln!("        시험용: --after SEC --screenshot PNG --record SEC --bench");
     std::process::exit(2)
 }

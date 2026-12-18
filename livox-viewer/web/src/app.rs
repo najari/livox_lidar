@@ -747,6 +747,7 @@ impl WebApp {
             range: if self.color_mode == "distance" { [0.0, 20.0] } else { [-1.5, 3.0] },
             grid: self.grid_visible,
             grid_z: self.grid_z,
+            ground: 0,
         };
         let gpu = self.gpu.clone();
         let cb = egui_glow::CallbackFn::new(move |_info, painter| {

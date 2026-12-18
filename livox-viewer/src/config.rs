@@ -28,6 +28,10 @@ pub struct Config {
     pub sim_pattern_csv: String,
     /// F3 test motion: the simulated lidar turns about Z at this rate (deg/s).
     pub sim_rotate_dps: f32,
+    /// F6: /livox/lidar in MCAP as pointcloud2 | custom (livox_ros_driver2 CustomMsg).
+    pub mcap_points: String,
+    /// F5: ground points off | dim | hide.
+    pub ground_mode: String,
 }
 
 impl Default for Config {
@@ -47,6 +51,8 @@ impl Default for Config {
             apply_install: false,
             sim_pattern_csv: String::new(),
             sim_rotate_dps: 0.0,
+            mcap_points: "pointcloud2".into(),
+            ground_mode: "off".into(),
         }
     }
 }
@@ -56,6 +62,11 @@ pub fn default_path() -> PathBuf {
 }
 
 impl Config {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn points_format(&self) -> crate::rosbag::PointsFormat {
+        if self.mcap_points == "custom" { crate::rosbag::PointsFormat::LivoxCustom } else { crate::rosbag::PointsFormat::PointCloud2 }
+    }
+
     pub fn load(path: &Path) -> Self {
         let Ok(text) = std::fs::read_to_string(path) else { return Self::default() };
         let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&text) else {

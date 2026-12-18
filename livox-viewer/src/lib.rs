@@ -7,6 +7,7 @@ pub mod config;
 pub mod deskew;
 pub mod device;
 pub mod export;
+pub mod ground;
 pub mod gui;
 pub mod lvx2;
 pub mod protocol;

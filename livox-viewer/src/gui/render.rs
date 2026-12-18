@@ -20,6 +20,7 @@ uniform int u_mode;
 uniform int u_hide_tag;
 uniform float u_size;
 uniform vec2 u_range;
+uniform int u_ground;                   // 0 off, 1 grey, 2 hidden (tag bit 7 = ground)
 out vec3 v_color;
 
 vec3 turbo(float x) {
@@ -38,7 +39,8 @@ vec3 turbo(float x) {
 
 void main() {
     float age = u_now - a_pos_t.w;
-    if (age > u_window || age < -0.5 || (u_hide_tag == 1 && (a_rt.y & 63u) != 0u)) {
+    bool ground = (a_rt.y & 128u) != 0u;
+    if (age > u_window || age < -0.5 || (u_hide_tag == 1 && (a_rt.y & 63u) != 0u) || (u_ground == 2 && ground)) {
         gl_Position = vec4(2.0, 2.0, 2.0, 1.0);   // outside the clip volume
         gl_PointSize = 1.0;
         v_color = vec3(0.0);
@@ -57,6 +59,9 @@ void main() {
         v = (a_pos_t.z - u_range.x) / (u_range.y - u_range.x);
     }
     v_color = u_mode == 3 ? vec3(0.85, 0.88, 0.92) : turbo(v);
+    if (u_ground == 1 && ground) {
+        v_color = vec3(0.42, 0.40, 0.37);
+    }
 }
 "#;
 
@@ -108,6 +113,8 @@ pub struct DrawParams {
     pub range: [f32; 2],
     pub grid: bool,
     pub grid_z: f32,
+    /// 0 off, 1 grey, 2 hidden.
+    pub ground: i32,
 }
 
 /// Slots to upload: offset in points, interleaved (x, y, z, t) and (refl, tag).
@@ -312,6 +319,7 @@ impl GpuCloud {
             gl.uniform_1_f32(u("u_size").as_ref(), p.point_size_px);
             gl.uniform_2_f32(u("u_range").as_ref(), p.range[0], p.range[1]);
             gl.uniform_1_i32(u("u_round").as_ref(), (p.point_size_px >= 3.0) as i32);
+            gl.uniform_1_i32(u("u_ground").as_ref(), p.ground);
             gl.bind_vertex_array(Some(o.vao));
             gl.draw_arrays(glow::POINTS, 0, self.capacity as i32);
             gl.bind_vertex_array(None);

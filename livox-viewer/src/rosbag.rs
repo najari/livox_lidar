@@ -7,6 +7,9 @@
 //! - `/livox/imu`: sensor_msgs/msg/Imu, one message per sample; rad/s and m/s^2 (the lidar
 //!   sends g), orientation unknown (covariance[0] = -1, per REP 145).
 //!
+//! - or `/livox/lidar` as livox_ros_driver2/msg/CustomMsg (PointsFormat::LivoxCustom), the
+//!   form FAST-LIO's Mid-360 config subscribes to: timebase + per-point offset_time (ns).
+//!
 //! Message times are the lidar's own clock, so points and IMU line up. Points are stored in
 //! the lidar frame as received: no deskew, no install attitude.
 //! The MCAP container comes from the `mcap` crate; the CDR bodies are written here.
@@ -50,7 +53,7 @@ impl Cdr {
         Self { buf: vec![0x00, 0x01, 0x00, 0x00] }
     }
     fn align(&mut self, n: usize) {
-        while (self.buf.len() - 4) % n != 0 {
+        while !(self.buf.len() - 4).is_multiple_of(n) {
             self.buf.push(0);
         }
     }
@@ -66,6 +69,14 @@ impl Cdr {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
     pub fn f64(&mut self, v: f64) {
+        self.align(8);
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+    pub fn f32(&mut self, v: f32) {
+        self.align(4);
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+    pub fn u64(&mut self, v: u64) {
         self.align(8);
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
@@ -97,7 +108,7 @@ impl<'a> CdrReader<'a> {
         Self { b, pos: 4 }
     }
     fn align(&mut self, n: usize) {
-        while (self.pos - 4) % n != 0 {
+        while !(self.pos - 4).is_multiple_of(n) {
             self.pos += 1;
         }
     }
@@ -120,6 +131,14 @@ impl<'a> CdrReader<'a> {
     pub fn f64(&mut self) -> Option<f64> {
         self.align(8);
         Some(f64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+    pub fn f32(&mut self) -> Option<f32> {
+        self.align(4);
+        Some(f32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+    pub fn u64(&mut self) -> Option<u64> {
+        self.align(8);
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
     }
     pub fn string(&mut self) -> Option<String> {
         let n = self.u32()? as usize;
@@ -199,6 +218,107 @@ float64 y
 float64 z
 "
     )
+}
+
+pub fn custom_msg_schema() -> String {
+    format!(
+        "std_msgs/Header header
+uint64 timebase
+uint32 point_num
+uint8  lidar_id
+uint8[3]  rsvd
+CustomPoint[] points
+{HEADER_DEFS}================================================================================
+MSG: livox_ros_driver2/CustomPoint
+uint32 offset_time
+float32 x
+float32 y
+float32 z
+uint8 reflectivity
+uint8 tag
+uint8 line
+"
+    )
+}
+
+/// How `/livox/lidar` is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PointsFormat {
+    /// sensor_msgs/msg/PointCloud2 (Foxglove, RViz, most tools)
+    #[default]
+    PointCloud2,
+    /// livox_ros_driver2/msg/CustomMsg (FAST-LIO, Point-LIO)
+    LivoxCustom,
+}
+
+impl PointsFormat {
+    pub fn schema_name(self) -> &'static str {
+        match self {
+            PointsFormat::PointCloud2 => "sensor_msgs/msg/PointCloud2",
+            PointsFormat::LivoxCustom => "livox_ros_driver2/msg/CustomMsg",
+        }
+    }
+    fn schema(self) -> String {
+        match self {
+            PointsFormat::PointCloud2 => pointcloud2_schema(),
+            PointsFormat::LivoxCustom => custom_msg_schema(),
+        }
+    }
+    fn encode(self, b: &PointBatch) -> Vec<u8> {
+        match self {
+            PointsFormat::PointCloud2 => encode_pointcloud2(b, 0..b.len()),
+            PointsFormat::LivoxCustom => encode_custom_msg(b),
+        }
+    }
+}
+
+/// All points of `b` as one CustomMsg. timebase = the first point's time; offset_time is
+/// relative to it (a late point earlier than the first is clamped to 0).
+pub fn encode_custom_msg(b: &PointBatch) -> Vec<u8> {
+    let base = b.t.first().map(|t| (t * 1e9).round() as u64).unwrap_or(0);
+    let mut c = Cdr::new();
+    c.header(base, FRAME_ID);
+    c.u64(base);
+    c.u32(b.len() as u32);
+    c.u8(0); // lidar_id
+    for _ in 0..3 {
+        c.u8(0); // rsvd
+    }
+    c.u32(b.len() as u32);
+    for i in 0..b.len() {
+        let t = (b.t[i] * 1e9).round() as u64;
+        c.u32(t.saturating_sub(base).min(u32::MAX as u64) as u32);
+        for v in b.xyz[i] {
+            c.f32(v);
+        }
+        c.u8(b.refl[i]);
+        c.u8(b.tag[i]);
+        c.u8(0); // line
+    }
+    c.buf
+}
+
+/// One CustomPoint read back: (offset_time ns, xyz, reflectivity, tag).
+pub type CustomPoint = (u32, [f32; 3], u8, u8);
+
+/// (timebase ns, points)
+pub fn decode_custom_msg(body: &[u8]) -> Option<(u64, Vec<CustomPoint>)> {
+    let mut r = CdrReader::new(body);
+    r.header()?;
+    let base = r.u64()?;
+    let _num = r.u32()?;
+    for _ in 0..4 {
+        r.u8()?;
+    }
+    let n = r.u32()? as usize;
+    let mut pts = Vec::with_capacity(n);
+    for _ in 0..n {
+        let off = r.u32()?;
+        let xyz = [r.f32()?, r.f32()?, r.f32()?];
+        let (refl, tag, _line) = (r.u8()?, r.u8()?, r.u8()?);
+        pts.push((off, xyz, refl, tag));
+    }
+    Some((base, pts))
 }
 
 const FLOAT32: u8 = 7;
@@ -358,6 +478,7 @@ pub struct BagWriter {
     w: mcap::Writer<BufWriter<File>>,
     cloud_ch: u16,
     imu_ch: Option<u16>,
+    format: PointsFormat,
     seq_cloud: u32,
     seq_imu: u32,
     /// Points of the 100 ms frame being filled, and that frame's index.
@@ -368,7 +489,7 @@ pub struct BagWriter {
 }
 
 impl BagWriter {
-    pub fn create(path: &Path, with_imu: bool) -> Result<Self, String> {
+    pub fn create(path: &Path, with_imu: bool, format: PointsFormat) -> Result<Self, String> {
         let file = File::create(path).map_err(|e| format!("{} 파일을 만들 수 없습니다: {e}", path.display()))?;
         let mut w = mcap::WriteOptions::new()
             .profile("ros2")
@@ -377,7 +498,7 @@ impl BagWriter {
             .create(BufWriter::new(file))
             .map_err(merr)?;
         let none = BTreeMap::new();
-        let s = w.add_schema("sensor_msgs/msg/PointCloud2", "ros2msg", pointcloud2_schema().as_bytes()).map_err(merr)?;
+        let s = w.add_schema(format.schema_name(), "ros2msg", format.schema().as_bytes()).map_err(merr)?;
         let cloud_ch = w.add_channel(s, POINTS_TOPIC, "cdr", &none).map_err(merr)?;
         let imu_ch = if with_imu {
             let s = w.add_schema("sensor_msgs/msg/Imu", "ros2msg", imu_schema().as_bytes()).map_err(merr)?;
@@ -389,6 +510,7 @@ impl BagWriter {
             w,
             cloud_ch,
             imu_ch,
+            format,
             seq_cloud: 0,
             seq_imu: 0,
             pending: PointBatch::default(),
@@ -419,7 +541,7 @@ impl BagWriter {
         if self.pending.is_empty() {
             return Ok(());
         }
-        let body = encode_pointcloud2(&self.pending, 0..self.pending.len());
+        let body = self.format.encode(&self.pending);
         let t = (self.pending.t[0] * 1e9).round() as u64;
         self.w
             .write_to_known_channel(&MessageHeader { channel_id: self.cloud_ch, sequence: self.seq_cloud, log_time: t, publish_time: t }, &body)
@@ -470,8 +592,8 @@ pub struct BagRecorder {
 }
 
 impl BagRecorder {
-    pub fn start(path: &Path) -> Result<Self, String> {
-        let mut w = BagWriter::create(path, true)?;
+    pub fn start(path: &Path, format: PointsFormat) -> Result<Self, String> {
+        let mut w = BagWriter::create(path, true, format)?;
         let counters = w.counters.clone();
         let (tx, rx) = unbounded::<RecItem>();
         let thread = std::thread::Builder::new()
@@ -522,12 +644,12 @@ impl Drop for BagRecorder {
 }
 
 /// LVX2 -> MCAP: points only (LVX2 has no IMU), lidar frame (no extrinsics).
-pub fn convert_lvx2(src: &Path, dst: &Path) -> Result<BagStats, String> {
+pub fn convert_lvx2(src: &Path, dst: &Path, format: PointsFormat) -> Result<BagStats, String> {
     let mut r = Lvx2Reader::open(src).map_err(|e| e.0)?;
     if r.frame_count() == 0 {
         return Err("변환할 프레임이 없습니다".into());
     }
-    let mut w = BagWriter::create(dst, false)?;
+    let mut w = BagWriter::create(dst, false, format)?;
     for i in 0..r.frame_count() {
         let f = r.read_frame(i).map_err(|e| e.0)?;
         w.add_points(&r.decode_frame_raw(&f))?;
@@ -573,9 +695,29 @@ mod tests {
     }
 
     #[test]
+    fn custom_msg_roundtrip_and_bag() {
+        let mut b = PointBatch::default();
+        b.push([1.0, -2.0, 0.5], 77, 0x10, 7.000_000_000);
+        b.push([3.0, 4.0, 5.0], 200, 0x00, 7.000_004_950);
+        let (base, pts) = decode_custom_msg(&encode_custom_msg(&b)).unwrap();
+        assert_eq!(base, 7_000_000_000);
+        assert_eq!(pts, vec![(0, [1.0, -2.0, 0.5], 77, 0x10), (4950, [3.0, 4.0, 5.0], 200, 0)]);
+
+        let path = std::env::temp_dir().join(format!("lv-bag-custom-{}.mcap", std::process::id()));
+        let mut w = BagWriter::create(&path, false, PointsFormat::LivoxCustom).unwrap();
+        w.add_points(&b).unwrap();
+        w.finish().unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let m = mcap::MessageStream::new(&bytes).unwrap().next().unwrap().unwrap();
+        assert_eq!(m.channel.schema.as_ref().unwrap().name, "livox_ros_driver2/msg/CustomMsg");
+        assert_eq!(decode_custom_msg(&m.data).unwrap().1.len(), 2);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn writer_frames_by_100ms_and_reads_back() {
         let path = std::env::temp_dir().join(format!("lv-bag-{}.mcap", std::process::id()));
-        let mut w = BagWriter::create(&path, true).unwrap();
+        let mut w = BagWriter::create(&path, true, PointsFormat::PointCloud2).unwrap();
         // 0.35 s of points at 1 kHz -> frames [5.0,5.1) [5.1,5.2) [5.2,5.3) [5.3,5.35)
         let mut b = PointBatch::default();
         for i in 0..350 {

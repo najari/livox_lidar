@@ -138,7 +138,7 @@ fn lvx2_to_mcap_keeps_every_point() {
     }
     w.close().unwrap();
     let out = tmp("conv.mcap");
-    let st = rosbag::convert_lvx2(&path, &out).unwrap();
+    let st = rosbag::convert_lvx2(&path, &out, rosbag::PointsFormat::PointCloud2).unwrap();
     let (raw, _) = p::decode_point_packets(pkts.iter().map(|v| v.as_slice()));
     assert_eq!(st.points, raw.len() as u64);
     assert_eq!(st.imu_messages, 0);

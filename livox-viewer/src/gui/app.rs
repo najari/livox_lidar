@@ -18,6 +18,7 @@ use crate::config::Config;
 use crate::deskew::Deskew;
 use crate::device::{detect_mode_text, discover, ControlClient, DeviceStatus, DiscoverOptions, ExtSettings};
 use crate::export;
+use crate::ground::{GroundTracker, GROUND_BIT};
 use crate::lvx2::{Lvx2Device, Lvx2Writer};
 use crate::protocol::{self as p, DiscoveryInfo, ImuSample, LidarIpCfg};
 use crate::rosbag::{self, BagRecorder};
@@ -142,6 +143,9 @@ pub struct ViewerApp {
     /// F1: last values read from the lidar, and the copy the settings group edits.
     ext: ExtSettings,
     ext_form: ExtSettings,
+    /// F5: ground plane estimate.
+    ground: GroundTracker,
+    last_ground_fit: Instant,
 }
 
 /// Keys refreshed with every status poll (diagnostics and time sync).
@@ -202,6 +206,16 @@ impl ViewerApp {
             deskew: Deskew::new(),
             ext: ExtSettings::default(),
             ext_form: ExtSettings::default(),
+            ground: GroundTracker::new(),
+            last_ground_fit: Instant::now(),
+        }
+    }
+
+    fn ground_index(&self) -> i32 {
+        match self.cfg.ground_mode.as_str() {
+            "dim" => 1,
+            "hide" => 2,
+            _ => 0,
         }
     }
 
@@ -349,6 +363,7 @@ impl ViewerApp {
         self.status = src.file_status.clone().unwrap_or_default();
         self.last_imu = None;
         self.deskew.reset();
+        self.ground.reset();
         self.ext = ExtSettings::default();
         self.ext_form = ExtSettings::default();
         self.source = Some(src);
@@ -564,7 +579,7 @@ impl ViewerApp {
         let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
         if self.cfg.record_format == "mcap" {
             let path = dir.join(format!("{stamp}.mcap"));
-            match BagRecorder::start(&path) {
+            match BagRecorder::start(&path, self.cfg.points_format()) {
                 Ok(r) => self.recording = Some(Recording { writer: RecWriter::Mcap(r), started: Instant::now() }),
                 Err(e) => self.error("녹화 실패", e),
             }
@@ -642,7 +657,8 @@ impl ViewerApp {
         }
         let Some(dst) = sd.save_file() else { return };
         self.say(format!("{} 변환 중…", src.display()));
-        self.run_bg(move || rosbag::convert_lvx2(&src, &dst).map(|st| (dst, st)), |app, r| match r {
+        let format = self.cfg.points_format();
+        self.run_bg(move || rosbag::convert_lvx2(&src, &dst, format).map(|st| (dst, st)), |app, r| match r {
             Ok((dst, st)) => app.say(format!("{}에 점군 {}개(점 {}개)를 저장했습니다. {:.1} MB", dst.display(), st.cloud_messages, st.points, st.bytes as f64 / 1e6)),
             Err(e) => app.error("MCAP 변환 실패", e),
         });
@@ -650,7 +666,12 @@ impl ViewerApp {
 
     // ============================================================ export / screenshot
     fn export_cloud(&mut self) {
-        let snap = self.ring.snapshot(self.cfg.window_s, self.cfg.hide_tagged);
+        let mut snap = self.ring.snapshot(self.cfg.window_s, self.cfg.hide_tagged);
+        if self.ground_index() == 2 {
+            let keep: Vec<usize> = (0..snap.tag.len()).filter(|&i| snap.tag[i] & GROUND_BIT == 0).collect();
+            snap.xyz = keep.iter().map(|&i| snap.xyz[i]).collect();
+            snap.refl = keep.iter().map(|&i| snap.refl[i]).collect();
+        }
         if snap.xyz.is_empty() {
             return self.say("내보낼 점이 없습니다.");
         }
@@ -714,7 +735,15 @@ impl ViewerApp {
                 if let Some(a) = install {
                     a.transform(&mut b.xyz);
                 }
+                if self.ground_index() != 0 {
+                    self.ground.observe(b);
+                    self.ground.mark(b);
+                }
                 render::append_and_stage(&mut self.ring, &self.gpu, &mut self.staged_generation, b);
+            }
+            if self.ground_index() != 0 && self.last_ground_fit.elapsed() > Duration::from_millis(500) {
+                self.last_ground_fit = Instant::now();
+                self.ground.refit();
             }
         }
         if let Some(imu) = u.imu {
@@ -760,6 +789,9 @@ impl ViewerApp {
             "deskew_yaw_deg": self.deskew.current().map(|q| (q.yaw().to_degrees() * 10.0).round() / 10.0),
             "ext_read": self.ext.install.is_some(),
             "diag": self.ext.diag.map(|d| d.0),
+            "ground_mode": self.cfg.ground_mode,
+            "ground_height_m": self.ground.plane.map(|p| (p.height() * 1000.0).round() / 1000.0),
+            "ground_tilt_deg": self.ground.plane.map(|p| (p.tilt_deg() * 10.0).round() / 10.0),
             "gl_upload_mb": (self.gpu.lock().unwrap().uploaded_bytes as f64 / 1e5).round() / 10.0,
             "recording": self.last_recording.as_ref().map(|p| p.display().to_string()),
             "gl_error": self.gpu.lock().unwrap().error.clone(),
@@ -961,6 +993,38 @@ impl ViewerApp {
                 .changed()
             {
                 self.ring.clear();
+            }
+            ui.horizontal(|ui| {
+                ui.label("바닥");
+                let label = |m: &str| match m {
+                    "dim" => "회색으로",
+                    "hide" => "숨기기",
+                    _ => "구분 안 함",
+                };
+                let before = self.cfg.ground_mode.clone();
+                egui::ComboBox::from_id_salt("ground").selected_text(label(&before)).show_ui(ui, |ui| {
+                    for m in ["off", "dim", "hide"] {
+                        ui.selectable_value(&mut self.cfg.ground_mode, m.to_string(), label(m));
+                    }
+                });
+                if before == "off" && self.cfg.ground_mode != "off" {
+                    self.ground.reset();
+                }
+            });
+            if self.ground_index() != 0 {
+                ui.horizontal(|ui| {
+                    match self.ground.plane {
+                        Some(pl) => {
+                            ui.label(RichText::new(format!("센서 아래 {:.2} m · 기울기 {:.1}°", pl.height(), pl.tilt_deg())).small());
+                            if ui.small_button("격자를 바닥에").clicked() {
+                                self.cfg.grid_z = -pl.height();
+                            }
+                        }
+                        None => {
+                            ui.label(RichText::new("바닥 찾는 중").small());
+                        }
+                    }
+                });
             }
             ui.horizontal(|ui| {
                 let label = if self.paused { "다시 표시" } else { "화면 멈춤" };
@@ -1209,6 +1273,18 @@ impl ViewerApp {
                     });
                 });
             });
+            ui.horizontal(|ui| {
+                ui.label("MCAP 점 형식");
+                let cur = if self.cfg.mcap_points == "custom" { "Livox CustomMsg (FAST-LIO)" } else { "PointCloud2" };
+                ui.add_enabled_ui(self.recording.is_none(), |ui| {
+                    egui::ComboBox::from_id_salt("mcappts").selected_text(cur).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.cfg.mcap_points, "pointcloud2".to_string(), "PointCloud2");
+                        ui.selectable_value(&mut self.cfg.mcap_points, "custom".to_string(), "Livox CustomMsg (FAST-LIO)");
+                    });
+                })
+                .response
+                .on_hover_text("MCAP 녹화와 LVX2 변환에 씁니다. FAST-LIO의 Mid-360 설정은 CustomMsg를 받습니다.");
+            });
             let label = if self.recording.is_some() { "녹화 중지" } else { "녹화 시작" };
             if ui.add_enabled(live || self.recording.is_some(), egui::Button::new(label)).clicked() {
                 if self.recording.is_some() {
@@ -1229,7 +1305,7 @@ impl ViewerApp {
                 });
             } else if self.record_note.is_empty() {
                 ui.label(if self.cfg.record_format == "mcap" {
-                    "/livox/lidar(PointCloud2)와 /livox/imu(Imu)를 MCAP으로 저장합니다"
+                    "/livox/lidar(점)와 /livox/imu(Imu)를 MCAP으로 저장합니다"
                 } else {
                     "LVX2 형식으로 저장합니다"
                 });
@@ -1317,6 +1393,7 @@ impl ViewerApp {
             range: if self.cfg.color_mode == "distance" { [0.0, 20.0] } else { [-1.5, 3.0] },
             grid: self.grid_visible,
             grid_z: self.cfg.grid_z,
+            ground: self.ground_index(),
         };
         let gpu = self.gpu.clone();
         let cb = egui_glow::CallbackFn::new(move |_info, painter| {
