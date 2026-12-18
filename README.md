@@ -9,7 +9,7 @@ Livox Mid-360 라이다용 자체 점군 뷰어입니다. 공식 Livox Viewer 2�
 | [`livox-viewer/`](livox-viewer/) | 데스크톱 뷰어 (Rust + egui). 실시간 표시, 장치 상태·설정(FOV, 설치 자세, 감지 모드, IMU, 진단), IMU 회전 보정, 바닥 분리, LVX2·MCAP(ROS 2 bag) 녹화, LVX2 재생, PCD/PLY 내보내기, 가상 라이다 |
 | [`livox-viewer/web/`](livox-viewer/web/) | 웹 뷰어 (wasm, WebGL2)와 `livox-web` 브리지 (UDP → WebSocket) |
 | [`viewer/`](viewer/) | 처음 만든 Python 시험판 (PySide6 + pyqtgraph). 참조용 |
-| [`tools/`](tools/) | 장치 탐색·점검 스크립트, PC IP 설정 스크립트 |
+| [`tools/`](tools/) | 장치 탐색·점검 스크립트, PC IP 설정 스크립트, [`tools/slam/`](tools/slam/) FAST-LIO(ROS 2, WSL2) 실행 스크립트 |
 | [`docs/`](docs/) | [타당성 검토](docs/01-feasibility-review.md), [개발 지시서](docs/02-development-spec.md) |
 
 ## 네트워크
