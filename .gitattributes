@@ -1,0 +1,3 @@
+# Scripts run in Linux/WSL must keep LF line endings even on a Windows checkout.
+*.sh text eol=lf
+*.py text eol=lf
