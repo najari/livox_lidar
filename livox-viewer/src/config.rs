@@ -28,6 +28,8 @@ pub struct Config {
     pub sim_pattern_csv: String,
     /// F3 test motion: the simulated lidar turns about Z at this rate (deg/s).
     pub sim_rotate_dps: f32,
+    /// SLAM test motion: the simulated lidar moves along "circle,R,V" | "line,A,V" | "" (still).
+    pub sim_move: String,
     /// F6: /livox/lidar in MCAP as pointcloud2 | custom (livox_ros_driver2 CustomMsg).
     pub mcap_points: String,
     /// F5: ground points off | dim | hide.
@@ -51,6 +53,7 @@ impl Default for Config {
             apply_install: false,
             sim_pattern_csv: String::new(),
             sim_rotate_dps: 0.0,
+            sim_move: String::new(),
             mcap_points: "pointcloud2".into(),
             ground_mode: "off".into(),
         }

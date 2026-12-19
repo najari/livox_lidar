@@ -7,7 +7,7 @@
 |---|---|---|
 | `install_ros2_humble.sh` | ROS 2 Humble ros-base, MCAP 저장소 플러그인, pcl_ros, ros-dev-tools 설치 | root |
 | `build_slam.sh` | `~/livox_ws`에 Livox-SDK2(→ /usr/local), livox_ros_driver2, FAST_LIO를 받아 빌드 | root (빌드는 사용자 `nvidia`로) |
-| `run_fastlio.sh BAG.mcap` | FAST-LIO 실행 → bag 재생 → 경로 기록 → 지도 저장 | 일반 사용자 |
+| `run_fastlio.sh BAG.mcap [sim]` | FAST-LIO 실행 → bag 재생 → 경로 기록 → 지도 저장. 가상 라이다 녹화에는 `sim`을 붙임 | 일반 사용자 |
 | `odom_log.py OUT.csv [idle_s]` | `/Odometry`를 받아 CSV로 저장하고 총 회전각·위치 드리프트를 출력 | (run_fastlio.sh가 호출) |
 
 ## 전제
@@ -49,8 +49,8 @@ GUI에서는 녹화 형식을 MCAP, "MCAP 점 형식"을 CustomMsg로 고르면 
 cd livox-viewer
 # 실제 라이다 20초 녹화
 cargo run --release -- --live --record-format mcap --mcap-points custom --record 20
-# 가상 라이다(초당 20° 회전)로 시험
-cargo run --release -- --sim --sim-rotate 20 --record-format mcap --mcap-points custom --record 20
+# 가상 라이다로 시험: 원 경로(반지름 1.2 m, 0.5 m/s) 32초, 35초 뒤 뷰어 종료
+cargo run --release -- --sim --sim-move circle,1.2,0.5 --record-format mcap --mcap-points custom --record 32 --after 35
 ```
 
 녹화 파일은 `livox-viewer/recordings/<날짜_시각>.mcap`에 생깁니다(설정의 녹화 폴더를 바꿨다면 그곳).
@@ -59,8 +59,15 @@ cargo run --release -- --sim --sim-rotate 20 --record-format mcap --mcap-points 
 ## 3. 실행
 
 ```bash
-bash run_fastlio.sh /mnt/c/Users/<사용자>/claude/livox-lidar/livox-viewer/recordings/<파일>.mcap
+bash run_fastlio.sh /mnt/c/Users/<사용자>/claude/livox-lidar/livox-viewer/recordings/<파일>.mcap        # 실제 라이다
+bash run_fastlio.sh /mnt/c/Users/<사용자>/claude/livox-lidar/livox-viewer/recordings/<파일>.mcap sim    # 가상 라이다
 ```
+
+**`sim`을 붙이는 이유**: FAST-LIO의 `mid360.yaml`은 IMU–라이다 위치 차이(extrinsic)를 달리면서 추정합니다(`extrinsic_est_en: true`).
+가만히 있거나 천천히 움직이면 이 값을 알아낼 수 없어서, 라이다 위치는 맞는데 FAST-LIO가 내보내는 IMU 위치가 떠돕니다.
+가상 라이다를 15초 세워 둔 시험에서 이 때문에 0.2 m가 움직였습니다. 가상 라이다는 IMU가 라이다 원점에 있으므로,
+`sim`은 설치된 `mid360.yaml`을 복사해 `extrinsic_T`를 0으로, 추정을 끔으로 바꾼 설정(`/tmp/fastlio_cfg/mid360_sim.yaml`)으로 띄웁니다.
+실제 라이다는 원래 설정 그대로 씁니다.
 
 - FAST-LIO의 `mid360.yaml` 설정(토픽 `/livox/lidar`, `/livox/imu`)으로 띄우고 rviz는 끕니다.
 - 재생이 끝나 `/Odometry`가 6초 동안 오지 않으면 기록을 멈추고 `/map_save` 서비스를 불러 지도를 저장합니다.
@@ -69,15 +76,34 @@ bash run_fastlio.sh /mnt/c/Users/<사용자>/claude/livox-lidar/livox-viewer/rec
   - `fastlio_map.pcd` — FAST-LIO 지도
 - FAST-LIO 로그는 `/tmp/fastlio.log`에 남습니다.
 
-## 확인된 결과 (2026-12-18, 가상 라이다)
+## 4. 정답 경로와 비교 (가상 라이다)
 
-가상 라이다를 초당 20°로 20초 돌린 녹화(CustomMsg)에서:
+가상 라이다의 움직임은 시각만으로 정해지므로, FAST-LIO 경로(`fastlio_odom.csv`)를 정답과 바로 비교할 수 있습니다.
 
-- 경로 메시지 197개 / 19.59초, 총 회전 393.0°(실제 391.8°), 평균 20.06°/s
-- 제자리 회전인데 위치는 최대 0.162 m까지 흔들림, 끝 위치 (−0.022, 0.005, 0.062) m
-- 지도 18,618점, 12×9 m 방 모양 (시작 방향 차이로 약 4° 돌아가 있음)
+```powershell
+cd livox-viewer
+cargo run --release --example sim_truth -- ..\tools\slam\fastlio_odom.csv --move circle,1.2,0.5 --ext 0,0,0
+```
 
-이동(병진) 정확도는 아직 확인하지 않았습니다. 실제 라이다를 들고 걸으며 녹화한 파일로 시험이 필요합니다.
+`--move`·`--rotate`는 녹화 때와 같게 줍니다. `--ext`는 FAST-LIO 설정의 `extrinsic_T`이며, `sim` 실행이면 `0,0,0`입니다(생략하면 `mid360.yaml` 값).
+
+## 확인된 결과 (가상 라이다)
+
+2026-12-19, `sim` 설정, 32초 녹화(처음 3초 정지 + 2초 가속):
+
+| 경로 | 실제 거리 | FAST-LIO 거리 | 수평 오차 RMSE / 최대 | 높이 오차 | 방향 오차 RMSE |
+|---|---|---|---|---|---|
+| 원 `circle,1.2,0.5` (1.6바퀴) | 14.00 m | 14.03 m | 6 mm / 10 mm | −3.2 cm 일정 | 0.04° |
+| 직선 `line,2,0.5` (±2 m 왕복) | 9.31 m | 9.36 m | 6 mm / 10 mm | −3.4 cm 일정 | 0.03° |
+| 정지 15초 | 0 m | — | 7 mm / 8 mm | −3.2 cm 일정 | 0.08° |
+
+- 높이 오차는 시작 1초 안에 생긴 뒤 더 커지지 않습니다(표준편차 4~7 mm). 원인은 아직 모릅니다.
+- 같은 녹화를 `mid360.yaml` 그대로 돌리면 수평 오차가 0.1~0.2 m였고, 대부분 움직이기 전 정지 구간에서 생겼습니다(위 `sim` 설명).
+- 천장을 막기 전에는 높이가 0.25 m까지 떠올랐습니다. 가상 방은 바닥이 시야(아래 7°)에 거의 안 들어오고 벽은 높이를 못 잡기 때문입니다. 그래서 이동 경로가 있으면 천장을 막습니다.
+
+2026-12-18, 제자리 회전(초당 20°, 20초, 원래 설정): 총 회전 393.0°(실제 391.8°), 위치는 최대 0.162 m 흔들림.
+
+실제 라이다를 들고 움직인 녹화로는 아직 시험하지 않았습니다.
 
 ## 문제 해결
 

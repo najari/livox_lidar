@@ -22,7 +22,7 @@ use crate::ground::{GroundTracker, GROUND_BIT};
 use crate::lvx2::{Lvx2Device, Lvx2Writer};
 use crate::protocol::{self as p, DiscoveryInfo, ImuSample, LidarIpCfg};
 use crate::rosbag::{self, BagRecorder};
-use crate::sim::{FakeLidar, ScanPattern, SimOptions};
+use crate::sim::{FakeLidar, MovePath, ScanPattern, SimOptions};
 use crate::source::Source;
 
 pub const WINDOW_STEPS: [f32; 13] = [0.1, 0.2, 0.3, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 7.0, 10.0];
@@ -288,10 +288,14 @@ impl ViewerApp {
         }
     }
 
-    /// Simulator options from the settings (F2 pattern, F3 rotation). A bad pattern file
-    /// falls back to the built-in pattern with a message.
+    /// Simulator options from the settings (F2 pattern, F3 rotation, test path). A bad pattern
+    /// file falls back to the built-in pattern with a message, a bad path to standing still.
     fn sim_options(&mut self) -> SimOptions {
-        let mut opts = SimOptions { pattern: None, rotate_dps: self.cfg.sim_rotate_dps };
+        let path = MovePath::parse(&self.cfg.sim_move).unwrap_or_else(|e| {
+            self.say(format!("{e} 제자리에 둡니다."));
+            None
+        });
+        let mut opts = SimOptions { pattern: None, rotate_dps: self.cfg.sim_rotate_dps, path };
         let path = self.cfg.sim_pattern_csv.trim().to_string();
         if !path.is_empty() {
             match ScanPattern::load(Path::new(&path)) {
@@ -462,8 +466,12 @@ impl ViewerApp {
         if self.require_control().is_none() {
             return;
         }
+        // Only windows being written or switched on must be valid: the factory 0..0 window
+        // is empty and fine while it stays off.
+        let en = self.ext_form.fov_en.unwrap_or(0);
         for (i, f) in self.ext_form.fov.iter().enumerate() {
-            if let Some(Err(e)) = f.map(|f| f.validate()) {
+            let used = f.is_some() && (*f != self.ext.fov[i] || en & (1 << i) != 0);
+            if let (true, Some(Err(e))) = (used, f.map(|f| f.validate())) {
                 return self.error("FOV 영역 값 오류", format!("영역 {i}: {e}"));
             }
         }
@@ -1121,7 +1129,8 @@ impl ViewerApp {
                 ui.end_row();
                 if let Some(codes) = ext.hms.as_ref().filter(|c| !c.is_empty()) {
                     ui.label("진단 코드");
-                    ui.label(RichText::new(codes.iter().map(|c| format!("{c:08X}")).collect::<Vec<_>>().join(" ")).color(Color32::from_rgb(230, 80, 70)));
+                    ui.label(RichText::new(codes.iter().map(|&c| p::hms_text(c)).collect::<Vec<_>>().join("\n")).color(Color32::from_rgb(230, 80, 70)))
+                        .on_hover_text("Livox 위키의 Mid-360 HMS 코드 표 기준입니다. 경고(02)는 점검 권고이고, 0x0401처럼 지난 일을 알리는 코드는 전원을 다시 켤 때까지 남아 있을 수 있습니다.");
                     ui.end_row();
                 }
                 let mut row = |k: &str, v: String| {

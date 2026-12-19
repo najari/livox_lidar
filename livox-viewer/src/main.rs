@@ -31,6 +31,7 @@ fn main() -> eframe::Result {
     let mut color: Option<String> = None;
     let mut sim_pattern: Option<String> = None;
     let mut sim_rotate: Option<f32> = None;
+    let mut sim_move: Option<String> = None;
     let mut deskew = false;
     let mut record_format: Option<String> = None;
     let mut convert_args: Option<(PathBuf, PathBuf)> = None;
@@ -56,6 +57,7 @@ fn main() -> eframe::Result {
             "--full-screenshot" => start.full_window = true,
             "--sim-pattern" => sim_pattern = Some(val()),
             "--sim-rotate" => sim_rotate = val().parse().ok(),
+            "--sim-move" => sim_move = Some(val()),
             "--deskew" => deskew = true,
             "--record-format" => record_format = Some(val()),
             "--convert" => convert_args = Some((PathBuf::from(val()), PathBuf::from(val()))),
@@ -78,6 +80,12 @@ fn main() -> eframe::Result {
     }
     if let Some(r) = sim_rotate {
         cfg.sim_rotate_dps = r;
+    }
+    if let Some(m) = sim_move {
+        if let Err(e) = livox_viewer::sim::MovePath::parse(&m) {
+            usage(&e);
+        }
+        cfg.sim_move = m;
     }
     if deskew {
         cfg.deskew = true;
@@ -139,7 +147,7 @@ fn usage(err: &str) -> ! {
         eprintln!("{err}");
     }
     eprintln!("사용법: livox-viewer [--sim | --live | --file X.lvx2] [--config PATH] [--window SEC] [--color NAME]");
-    eprintln!("        확장: --sim-pattern CSV --sim-rotate DPS --deskew --record-format lvx2|mcap");
+    eprintln!("        확장: --sim-pattern CSV --sim-rotate DPS --sim-move circle,R,V|line,A,V --deskew --record-format lvx2|mcap");
     eprintln!("        변환: --convert IN.lvx2 OUT.mcap [--mcap-points custom]   바닥: --ground off|dim|hide");
     eprintln!("        시험용: --after SEC --screenshot PNG --record SEC --bench");
     std::process::exit(2)

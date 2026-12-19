@@ -481,9 +481,12 @@ pub struct FovCfg {
     pub pitch_stop: i32,
 }
 
+/// The factory value of both windows on a Mid-360: yaw 0..0 (an empty window, harmless while
+/// its fov_cfg_en bit is off), pitch -7..52. Seen on fw 13.18.0221 (yaw) and reported for
+/// 13.18.0244 (both).
 impl Default for FovCfg {
     fn default() -> Self {
-        Self { yaw_start: 0, yaw_stop: 359, pitch_start: -7, pitch_stop: 52 }
+        Self { yaw_start: 0, yaw_stop: 0, pitch_start: -7, pitch_stop: 52 }
     }
 }
 
@@ -499,12 +502,17 @@ impl FovCfg {
     pub fn decode(b: &[u8]) -> Option<Self> {
         (b.len() >= 16).then(|| Self { yaw_start: i32le(b, 0), yaw_stop: i32le(b, 4), pitch_start: i32le(b, 8), pitch_stop: i32le(b, 12) })
     }
-    /// The ranges the protocol allows: yaw [0, 360), pitch (-10, 60).
+    /// The ranges the protocol allows: yaw [0, 360), pitch (-10, 60). The device does not wrap
+    /// yaw past 360 (a reversed window is refused with 0x03) and an equal start and stop keeps
+    /// no points, so start must be below stop; cover 300..60 with two windows.
     pub fn validate(&self) -> Result<(), String> {
         let yaw_ok = |v: i32| (0..360).contains(&v);
         let pitch_ok = |v: i32| v > -10 && v < 60;
         if !yaw_ok(self.yaw_start) || !yaw_ok(self.yaw_stop) {
             return Err("yaw는 0 이상 360 미만이어야 합니다".into());
+        }
+        if self.yaw_start >= self.yaw_stop {
+            return Err("yaw는 시작이 끝보다 작아야 합니다 (0°를 넘어 감는 영역은 영역 두 개로 나누세요. 시작과 끝이 같으면 점이 모두 사라집니다)".into());
         }
         if !pitch_ok(self.pitch_start) || !pitch_ok(self.pitch_stop) || self.pitch_start >= self.pitch_stop {
             return Err("pitch는 -10 초과 60 미만이고 시작이 끝보다 작아야 합니다".into());
@@ -570,6 +578,47 @@ pub fn time_sync_text(t: u8) -> String {
         2 => "GPS".into(),
         other => format!("0x{other:02X}"),
     }
+}
+
+/// One HMS code in words: level (byte 0) and the meaning of its id (bytes 3..2), from the
+/// Livox wiki "Mid-360 HMS code" table.
+pub fn hms_text(code: u32) -> String {
+    let level = match code & 0xFF {
+        1 => "정보",
+        2 => "경고",
+        3 => "오류",
+        4 => "치명",
+        _ => "?",
+    };
+    let id = code >> 16;
+    let what = match id {
+        0x0102 | 0x0103 => "주변 온도가 높음",
+        0x0104 => "창이 더러움, 점군 신뢰도 저하",
+        0x0105 => "펌웨어 업그레이드 중 오류",
+        0x0111 | 0x0112 => "내부 부품 온도 이상",
+        0x0113 => "IMU 정지",
+        0x0114 => "주변 온도 높음",
+        0x0115 => "온도 한계 초과로 작동 정지",
+        0x0116 => "외부 전압 이상",
+        0x0117 => "라이다 파라미터 이상",
+        0x0118 => "내부 부품 손상",
+        0x0201 => "스캔 모듈 예열 중",
+        0x0210..=0x0219 => "스캔 모듈 이상",
+        0x021C => "스캔 모듈 코드 디스크 오염, 회전 속도 이상",
+        0x0304 => "TIA DC 이상, 측거 점군 이상",
+        0x0401 => "통신 링크가 끊겼다가 복구됨, 케이블·연결 확인",
+        0x0402 => "PTP 시간 동기 중단 또는 시간 차 과다",
+        0x0403 => "지원하지 않는 PTP 버전(1588-v2.1)",
+        0x0404 => "PPS 시간 동기 이상",
+        0x0405 => "시간 동기 예외 발생",
+        0x0406 => "시간 동기 정확도 낮음",
+        0x0407 => "GPS 신호 끊김으로 PPS 동기 실패",
+        0x0408 => "PPS 신호 끊김으로 PPS 동기 실패",
+        0x0409 => "GPS 신호 이상",
+        0x040A => "PTP와 gPTP 신호가 함께 있음",
+        _ => "설명 없음",
+    };
+    format!("{code:08X} {level}: {what}")
 }
 
 /// 0x8011: the non-zero diagnostic trouble codes.
@@ -950,6 +999,8 @@ mod tests {
         assert_eq!(FovCfg::decode(&fov.encode()), Some(fov));
         assert!(fov.validate().is_ok());
         assert!(FovCfg { yaw_stop: 360, ..fov }.validate().is_err());
+        assert!(FovCfg { yaw_start: 300, yaw_stop: 30, ..fov }.validate().is_err()); // no wrap
+        assert!(FovCfg::default().validate().is_err()); // factory 0..0 is an empty window
         assert!(FovCfg { pitch_start: -10, ..fov }.validate().is_err());
         assert!(FovCfg { pitch_start: 40, ..fov }.validate().is_err());
 
@@ -963,6 +1014,8 @@ mod tests {
         let mut hms = vec![0u8; 32];
         hms[4..8].copy_from_slice(&0x0102_0304u32.to_le_bytes());
         assert_eq!(hms_codes(&hms), vec![0x0102_0304]);
+        assert_eq!(hms_text(0x0401_0002), "04010002 경고: 통신 링크가 끊겼다가 복구됨, 케이블·연결 확인");
+        assert!(hms_text(0x0212_0004).contains("치명: 스캔 모듈 이상"));
     }
 
     #[test]

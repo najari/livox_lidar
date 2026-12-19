@@ -2,7 +2,7 @@
 //! discovery (56000), commands (56100), state push (to host 56201), point cloud (to host
 //! 56301, data type 1, 96 points per packet, ~2083 packets/s) and IMU (to host 56401, 200 Hz).
 //! Packets mirror the real device (fw 13.18.0221): free-running 16-bit udp_cnt, frame_cnt 0,
-//! point packet CRC left 0. The scene is a furnished room with an open roof, ray-cast along a
+//! point packet CRC left 0. The scene is a furnished room with an open roof (closed on a test path), ray-cast along a
 //! low-discrepancy (non-repeating) scan pattern.
 
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
@@ -97,29 +97,120 @@ impl ScanPattern {
     }
 }
 
+/// A planar test path for the simulated sensor, in the room (world) frame; z stays at 0.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MovePath {
+    /// Circle of radius `r` m at `v` m/s. Starts at the origin facing +x and turns left
+    /// (centre (0, r)); the heading follows the path.
+    Circle { r: f64, v: f64 },
+    /// Back and forth along x: x = a·sin(u·v/a), peak speed `v` m/s; the heading stays fixed.
+    Line { a: f64, v: f64 },
+}
+
+impl MovePath {
+    /// "" or "off" = no path; "circle,R,V" or "line,A,V" (metres, metres per second).
+    pub fn parse(s: &str) -> Result<Option<Self>, String> {
+        let s = s.trim();
+        if s.is_empty() || s == "off" {
+            return Ok(None);
+        }
+        let parts: Vec<&str> = s.split(',').map(str::trim).collect();
+        let num = |i: usize| parts.get(i).and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0);
+        let bad = || format!("이동 경로 '{s}'를 읽지 못했습니다. circle,반지름,속도 또는 line,진폭,속도 (m, m/s) 형식입니다.");
+        let (Some(a), Some(v), 3) = (num(1), num(2), parts.len()) else { return Err(bad()) };
+        match parts[0] {
+            "circle" if a <= 3.0 => Ok(Some(Self::Circle { r: a, v })),
+            "line" if a <= 4.0 => Ok(Some(Self::Line { a, v })),
+            "circle" | "line" => Err(format!("이동 경로 '{s}'가 방(12×9 m) 밖으로 나갑니다. 원은 반지름 3 m, 직선은 진폭 4 m까지입니다.")),
+            _ => Err(bad()),
+        }
+    }
+}
+
+/// With a path, the sensor first sits still this long (lidar-inertial odometry initialises
+/// on a still IMU), then speeds up smoothly over `MOVE_RAMP_S`.
+pub const MOVE_STILL_S: f64 = 3.0;
+pub const MOVE_RAMP_S: f64 = 2.0;
+const G: f64 = 9.80665;
+
+/// Ground-truth motion of the simulated sensor on its own clock (seconds since start).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Motion {
+    pub path: Option<MovePath>,
+    /// Extra turn about Z (F3 test motion), on top of a circle's heading.
+    pub rotate_rad_s: f64,
+}
+
+impl Motion {
+    /// Motion time: equal to `t` without a path (the old rotation-only behaviour);
+    /// with a path, 0 while still, then a smoothstep speed-up to full speed.
+    fn warp(&self, t: f64) -> f64 {
+        if self.path.is_none() {
+            return t;
+        }
+        let x = (t - MOVE_STILL_S) / MOVE_RAMP_S;
+        if x <= 0.0 {
+            0.0
+        } else if x < 1.0 {
+            MOVE_RAMP_S * (x.powi(3) - 0.5 * x.powi(4)) // ∫ (3x² − 2x³)
+        } else {
+            MOVE_RAMP_S * 0.5 + (t - MOVE_STILL_S - MOVE_RAMP_S)
+        }
+    }
+
+    /// Position (m, world frame) and yaw (rad) at time `t`.
+    pub fn pose(&self, t: f64) -> ([f64; 3], f64) {
+        let u = self.warp(t);
+        let mut yaw = self.rotate_rad_s * u;
+        let mut pos = [0.0; 3];
+        match self.path {
+            Some(MovePath::Circle { r, v }) => {
+                let th = v / r * u;
+                pos = [r * th.sin(), r * (1.0 - th.cos()), 0.0];
+                yaw += th;
+            }
+            Some(MovePath::Line { a, v }) => pos[0] = a * (u * v / a).sin(),
+            None => {}
+        }
+        (pos, yaw)
+    }
+
+    /// What a perfect IMU at the sensor origin reads at `t`: gyro (rad/s) and specific
+    /// force (g, +1 on z when still), both in the sensor frame. Central differences of `pose`.
+    pub fn imu(&self, t: f64) -> ([f64; 3], [f64; 3]) {
+        let h = 1e-3;
+        let ((p0, y0), (p1, y1), (p2, y2)) = (self.pose(t - h), self.pose(t), self.pose(t + h));
+        let acc: [f64; 3] = std::array::from_fn(|i| (p2[i] - 2.0 * p1[i] + p0[i]) / (h * h));
+        let f = [acc[0] / G, acc[1] / G, acc[2] / G + 1.0];
+        let (s, c) = y1.sin_cos();
+        ([0.0, 0.0, (y2 - y0) / (2.0 * h)], [c * f[0] + s * f[1], -s * f[0] + c * f[1], f[2]])
+    }
+}
+
 pub struct Scene {
     k: u64,
     rng: Rng,
     pattern: Option<Arc<ScanPattern>>,
-    /// The sensor turns about its Z axis at this rate (F3 test motion).
-    rotate_rad_s: f64,
+    /// How the sensor moves through the room (F3 rotation, translation paths).
+    motion: Motion,
     /// Enabled FOV windows (sensor frame); all None = the whole FOV.
     fov: [Option<p::FovCfg>; 2],
 }
 
-/// Is (azimuth, elevation) in radians inside an FOV window? yaw may wrap past 360.
+/// Is (azimuth, elevation) in radians inside an FOV window? Azimuth counts counter-clockwise
+/// from +x; there is no wrap past 360, and start == stop keeps nothing (as on the device).
 pub fn in_fov(w: &p::FovCfg, az: f64, el: f64) -> bool {
     let yaw = az.to_degrees().rem_euclid(360.0);
     let pitch = el.to_degrees();
     let (a, b) = (w.yaw_start as f64, w.yaw_stop as f64);
-    let yaw_in = if a <= b { yaw >= a && yaw <= b } else { yaw >= a || yaw <= b };
-    yaw_in && pitch >= w.pitch_start as f64 && pitch <= w.pitch_stop as f64
+    a < b && yaw >= a && yaw <= b && pitch >= w.pitch_start as f64 && pitch <= w.pitch_stop as f64
 }
 
-fn ray_box_inside(d: [f32; 3]) -> (f32, usize, bool) {
+/// Exit of a ray from the origin out of the box lo..hi that contains the origin.
+fn ray_box_inside(d: [f32; 3], lo: [f32; 3], hi: [f32; 3]) -> (f32, usize, bool) {
     let mut best = (f32::INFINITY, 0, false);
     for a in 0..3 {
-        let t = if d[a] > 0.0 { ROOM_MAX[a] / d[a] } else if d[a] < 0.0 { ROOM_MIN[a] / d[a] } else { f32::INFINITY };
+        let t = if d[a] > 0.0 { hi[a] / d[a] } else if d[a] < 0.0 { lo[a] / d[a] } else { f32::INFINITY };
         if t < best.0 {
             best = (t, a, d[a] > 0.0);
         }
@@ -168,7 +259,7 @@ fn ray_cylinder_z(d: [f32; 3], cx: f32, cy: f32, r: f32, z0: f32, z1: f32) -> f3
 
 impl Scene {
     pub fn new(seed: u64) -> Self {
-        Self { k: 0, rng: Rng::new(seed), pattern: None, rotate_rad_s: 0.0, fov: [None, None] }
+        Self { k: 0, rng: Rng::new(seed), pattern: None, motion: Motion::default(), fov: [None, None] }
     }
 
     /// Fire along a real scan pattern table instead of the golden-ratio sequence.
@@ -179,7 +270,13 @@ impl Scene {
 
     /// The sensor turns about Z at `dps` degrees per second; points stay in the sensor frame.
     pub fn with_rotation(mut self, dps: f32) -> Self {
-        self.rotate_rad_s = (dps as f64).to_radians();
+        self.motion.rotate_rad_s = (dps as f64).to_radians();
+        self
+    }
+
+    /// Move the sensor along `motion` (replaces any rotation set before).
+    pub fn with_motion(mut self, motion: Motion) -> Self {
+        self.motion = motion;
         self
     }
 
@@ -209,7 +306,7 @@ impl Scene {
         self.next_points_at(n, t, POINT_STEP_S)
     }
 
-    /// `n` points, point i fired at `t0 + i * step` seconds (only matters when rotating).
+    /// `n` points, point i fired at `t0 + i * step` seconds (only matters when moving).
     pub fn next_points_at(&mut self, n: usize, t0: f64, step: f64) -> Vec<RawPoint> {
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
@@ -220,27 +317,32 @@ impl Scene {
                 continue;
             }
             let ds = [el.cos() * az.cos(), el.cos() * az.sin(), el.sin()];
-            // World direction = Rz(yaw) * sensor direction; the room stays still.
-            let yaw = self.rotate_rad_s * (t0 + i as f64 * step);
+            // World direction = Rz(yaw) * sensor direction; the room stays still and the
+            // geometry is shifted by the sensor position so rays still start at the origin.
+            let (pos, yaw) = self.motion.pose(t0 + i as f64 * step);
             let (sy, cy) = yaw.sin_cos();
             let d = [(cy * ds[0] - sy * ds[1]) as f32, (sy * ds[0] + cy * ds[1]) as f32, ds[2] as f32];
             let ds = ds.map(|v| v as f32);
-            let (t_room, axis, positive) = ray_box_inside(d);
+            let o = pos.map(|v| v as f32);
+            let sub = |a: [f32; 3]| [a[0] - o[0], a[1] - o[1], a[2] - o[2]];
+            let (t_room, axis, positive) = ray_box_inside(d, sub(ROOM_MIN), sub(ROOM_MAX));
             let mut t = t_room;
             let mut refl: i32 = if axis == 2 { if positive { 20 } else { 35 } } else { 60 };
             for (t_obj, r_obj) in [
-                (ray_box_enter(d, [2.0, -2.5, -1.2], [3.2, -1.7, -0.45]), 90), // table
-                (ray_cylinder_z(d, -2.0, 2.0, 0.3, -1.2, 2.3), 120),            // pillar
-                (ray_sphere(d, [-2.5, -1.5, -0.7], 0.5), 220),                  // retro-reflective ball
+                (ray_box_enter(d, sub([2.0, -2.5, -1.2]), sub([3.2, -1.7, -0.45])), 90), // table
+                (ray_cylinder_z(d, -2.0 - o[0], 2.0 - o[1], 0.3, -1.2 - o[2], 2.3 - o[2]), 120), // pillar
+                (ray_sphere(d, sub([-2.5, -1.5, -0.7]), 0.5), 220),                 // retro-reflective ball
             ] {
                 if t_obj < t {
                     t = t_obj;
                     refl = r_obj;
                 }
             }
-            let hit = [d[0] * t, d[1] * t, d[2] * t];
+            let hit = [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t]; // world
             let doorway = axis == 0 && positive && hit[1].abs() < 0.6 && hit[2] < 0.9 && t >= t_room;
-            let roof = axis == 2 && positive && t >= t_room;
+            // The roof is open for the top-down view; on a test path it is closed, because walls
+            // alone leave the height unobservable to lidar odometry (the floor is out of view).
+            let roof = axis == 2 && positive && t >= t_room && self.motion.path.is_none();
             if doorway || roof {
                 out.push(RawPoint::default()); // no return
                 continue;
@@ -318,6 +420,14 @@ pub struct SimOptions {
     pub pattern: Option<Arc<ScanPattern>>,
     /// Turn the sensor about Z at this many degrees per second (F3 test motion).
     pub rotate_dps: f32,
+    /// Move the sensor along a path (SLAM translation tests); None = stays at the origin.
+    pub path: Option<MovePath>,
+}
+
+impl SimOptions {
+    pub fn motion(&self) -> Motion {
+        Motion { path: self.path, rotate_rad_s: (self.rotate_dps as f64).to_radians() }
+    }
 }
 
 pub struct FakeLidar {
@@ -532,8 +642,9 @@ fn serve(sock: UdpSocket, is_disc: bool, st: &Mutex<SimState>, stop: &AtomicBool
 }
 
 fn stream(out: UdpSocket, st: &Mutex<SimState>, stop: &AtomicBool, sn: &str, sent_total: &AtomicU64, t0: Instant, opts: SimOptions) {
-    let mut scene = Scene::new(1).with_pattern(opts.pattern.clone()).with_rotation(opts.rotate_dps);
-    let rot = (opts.rotate_dps as f64).to_radians() as f32;
+    let motion = opts.motion();
+    let mut scene = Scene::new(1).with_pattern(opts.pattern.clone()).with_motion(motion);
+    let mut imu_rng = Rng::new(2);
     let step = p::point_step_s(p::MID360_TIME_INTERVAL, POINTS_PER_PACKET);
     let start = Instant::now();
     let mut sent: u64 = 0;
@@ -581,9 +692,22 @@ fn stream(out: UdpSocket, st: &Mutex<SimState>, stop: &AtomicBool, sn: &str, sen
             let offset = t0.elapsed().as_secs_f64() - elapsed; // stream start on the t0 clock
             for j in imu_sent.max(imu_due.saturating_sub(10))..imu_due {
                 let te = j as f64 / 200.0;
-                let w = (te * 2.0).sin() as f32;
                 let ts_j = ((te + offset) * 1e9) as u64;
-                let _ = out.send_to(&p::build_imu_packet([0.002 * w, -0.001, 0.0005 + rot], [0.01 * w, -0.005, 1.0], ts_j), imu_dest);
+                let (gyro, acc) = motion.imu(te + offset);
+                let (gyro, acc) = (gyro.map(|v| v as f32), acc.map(|v| v as f32));
+                let (g, a) = if motion.path.is_none() {
+                    // the old slow wobble, so the IMU graph has something to show
+                    let w = (te * 2.0).sin() as f32;
+                    ([0.002 * w, -0.001, 0.0005 + gyro[2]], [0.01 * w, -0.005, acc[2]])
+                } else {
+                    // moving: the true motion plus white noise and a small gyro bias, no wobble
+                    let mut n = |s: f32| s * imu_rng.normal();
+                    (
+                        [gyro[0] + n(0.002), gyro[1] + n(0.002), gyro[2] + 0.0005 + n(0.002)],
+                        [acc[0] + n(0.003), acc[1] + n(0.003), acc[2] + n(0.003)],
+                    )
+                };
+                let _ = out.send_to(&p::build_imu_packet(g, a, ts_j), imu_dest);
             }
         }
         imu_sent = imu_due;
@@ -619,11 +743,15 @@ mod tests {
     }
 
     #[test]
-    fn fov_window_wraps() {
-        let w = p::FovCfg { yaw_start: 300, yaw_stop: 30, pitch_start: 0, pitch_stop: 20 };
+    fn fov_window() {
         let r = |d: f64| d.to_radians();
-        assert!(in_fov(&w, r(350.0), r(10.0)) && in_fov(&w, r(-10.0), r(10.0)) && in_fov(&w, r(20.0), r(0.0)));
-        assert!(!in_fov(&w, r(100.0), r(10.0)) && !in_fov(&w, r(0.0), r(25.0)));
+        let w = p::FovCfg { yaw_start: 300, yaw_stop: 359, pitch_start: 0, pitch_stop: 20 };
+        assert!(in_fov(&w, r(350.0), r(10.0)) && in_fov(&w, r(-10.0), r(10.0)));
+        assert!(!in_fov(&w, r(20.0), r(10.0)) && !in_fov(&w, r(350.0), r(25.0)));
+        // no wrap, and the factory 0..0 window keeps nothing
+        let rev = p::FovCfg { yaw_start: 300, yaw_stop: 30, ..w };
+        assert!(!in_fov(&rev, r(350.0), r(10.0)) && !in_fov(&rev, r(10.0), r(10.0)));
+        assert!(!in_fov(&p::FovCfg::default(), r(0.0), r(10.0)));
     }
 
     #[test]
@@ -631,5 +759,71 @@ mod tests {
         let a = Scene::new(3).next_points(500);
         let b = Scene::new(3).with_rotation(0.0).next_points_at(500, 123.0, 5e-6);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn move_path_parse() {
+        assert_eq!(MovePath::parse("").unwrap(), None);
+        assert_eq!(MovePath::parse("off").unwrap(), None);
+        assert_eq!(MovePath::parse("circle, 1.2, 0.5").unwrap(), Some(MovePath::Circle { r: 1.2, v: 0.5 }));
+        assert_eq!(MovePath::parse("line,2,0.4").unwrap(), Some(MovePath::Line { a: 2.0, v: 0.4 }));
+        for bad in ["circle,1", "circle,0,1", "square,1,1", "line,2,x", "circle,5,1", "line,1,1,1"] {
+            assert!(MovePath::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn motion_still_then_moves_and_imu_matches() {
+        let (r, v) = (1.2, 0.5);
+        let m = Motion { path: Some(MovePath::Circle { r, v }), rotate_rad_s: 0.0 };
+        // still at the start: origin, yaw 0, the IMU reads gravity only
+        for t in [0.0, 1.0, MOVE_STILL_S - 0.01] {
+            assert_eq!(m.pose(t), ([0.0; 3], 0.0));
+            let (g, a) = m.imu(t);
+            assert!(g[2].abs() < 1e-9 && a[0].abs() < 1e-6 && a[1].abs() < 1e-6 && (a[2] - 1.0).abs() < 1e-9, "{g:?} {a:?}");
+        }
+        // full speed: stays on the circle, turns at v/r, centripetal v²/r to the left (+y body)
+        let t = MOVE_STILL_S + MOVE_RAMP_S + 4.0;
+        let (pos, _) = m.pose(t);
+        assert!(((pos[0]).powi(2) + (pos[1] - r).powi(2)).sqrt() - r < 1e-9);
+        let (g, a) = m.imu(t);
+        assert!((g[2] - v / r).abs() < 1e-6, "{g:?}");
+        assert!(a[0].abs() < 1e-5 && (a[1] - v * v / r / G).abs() < 1e-5 && (a[2] - 1.0).abs() < 1e-9, "{a:?}");
+        // speed is continuous through the ramp
+        let speed = |t: f64| {
+            let (p0, _) = m.pose(t - 1e-4);
+            let (p1, _) = m.pose(t + 1e-4);
+            ((p1[0] - p0[0]).powi(2) + (p1[1] - p0[1]).powi(2)).sqrt() / 2e-4
+        };
+        assert!(speed(MOVE_STILL_S + 0.01) < 0.01 && (speed(MOVE_STILL_S + MOVE_RAMP_S) - v).abs() < 1e-3);
+
+        // the line keeps its heading; its peak deceleration a·(v/a)² shows up on body x
+        let (amp, v) = (2.0, 0.5);
+        let m = Motion { path: Some(MovePath::Line { a: amp, v }), rotate_rad_s: 0.0 };
+        let u_peak = std::f64::consts::FRAC_PI_2 * amp / v; // motion time of x = +a
+        let t = MOVE_STILL_S + MOVE_RAMP_S + (u_peak - MOVE_RAMP_S * 0.5);
+        let (pos, yaw) = m.pose(t);
+        assert!((pos[0] - amp).abs() < 1e-9 && yaw == 0.0);
+        let (_, a) = m.imu(t);
+        assert!((a[0] + v * v / amp / G).abs() < 1e-5, "{a:?}");
+    }
+
+    #[test]
+    fn moving_sensor_sees_the_room_shift() {
+        // Facing +x, a ray at azimuth 20° (clear of the doorway) hits the x = 6 wall; after
+        // moving to x = a it reaches the wall a metres sooner along x.
+        let pat = Arc::new(ScanPattern::parse("Time/s,Azimuth/deg,Zenith/deg\n0,20.0,85.0\n").unwrap());
+        let range = |p: &RawPoint| ((p.x as f32).powi(2) + (p.y as f32).powi(2) + (p.z as f32).powi(2)).sqrt() / 1000.0;
+        let amp = 2.0;
+        let m = Motion { path: Some(MovePath::Line { a: amp, v: 0.5 }), rotate_rad_s: 0.0 };
+        let t_peak = MOVE_STILL_S + MOVE_RAMP_S + (std::f64::consts::FRAC_PI_2 * amp / 0.5 - MOVE_RAMP_S * 0.5);
+        let mut s = Scene::new(5).with_pattern(Some(pat)).with_motion(m);
+        let still: Vec<f32> = s.next_points_at(50, 0.0, 0.0).iter().filter(|p| p.tag == 0).map(range).collect();
+        let moved: Vec<f32> = s.next_points_at(50, t_peak, 0.0).iter().filter(|p| p.tag == 0).map(range).collect();
+        let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
+        let k = 5f32.to_radians().cos() * 20f32.to_radians().cos();
+        let expect = 6.0 / k;
+        assert!((mean(&still) - expect).abs() < 0.02, "{}", mean(&still));
+        assert!((mean(&moved) - (6.0 - amp as f32) / k).abs() < 0.02, "{}", mean(&moved));
     }
 }

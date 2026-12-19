@@ -1,8 +1,20 @@
 #!/usr/bin/env bash
 # Run FAST-LIO (Mid-360 config) on an MCAP bag recorded by the viewer.
-# Usage: run_fastlio.sh BAG.mcap   -> odometry CSV, summary and the saved map in $S/
+# Usage: run_fastlio.sh BAG.mcap [sim]   -> odometry CSV, summary and the saved map in $S/
+#   sim: for the viewer's simulated lidar, whose IMU sits at the lidar origin. Uses a copy of
+#        mid360.yaml with extrinsic_T = 0 and online extrinsic estimation off; with it on, a
+#        still or gently moving sensor lets the IMU position wander while the lidar stays put.
 S="$(cd "$(dirname "$0")" && pwd)"
 BAG="$1"
+CFG_ARGS="config_file:=mid360.yaml"
+if [ "$2" = "sim" ]; then
+  mkdir -p /tmp/fastlio_cfg
+  sed -e 's/extrinsic_est_en:.*/extrinsic_est_en:  false/' \
+      -e 's/extrinsic_T:.*/extrinsic_T: [ 0.0, 0.0, 0.0 ]/' \
+      ~/livox_ws/install/fast_lio/share/fast_lio/config/mid360.yaml > /tmp/fastlio_cfg/mid360_sim.yaml
+  grep -E "extrinsic_(est_en|T)" /tmp/fastlio_cfg/mid360_sim.yaml
+  CFG_ARGS="config_path:=/tmp/fastlio_cfg config_file:=mid360_sim.yaml"
+fi
 source /opt/ros/humble/setup.bash
 source ~/livox_ws/install/setup.bash
 export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
@@ -12,7 +24,7 @@ mkdir -p ~/livox_ws/src/FAST_LIO/PCD
 rm -f ~/livox_ws/src/FAST_LIO/PCD/scans.pcd
 
 cd /tmp && rm -f /tmp/test.pcd
-ros2 launch fast_lio mapping.launch.py config_file:=mid360.yaml rviz:=false > /tmp/fastlio.log 2>&1 &
+ros2 launch fast_lio mapping.launch.py $CFG_ARGS rviz:=false > /tmp/fastlio.log 2>&1 &
 LAUNCH=$!
 sleep 5
 python3 "$S/odom_log.py" "$S/fastlio_odom.csv" 6 > /tmp/odom_summary.txt 2>&1 &

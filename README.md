@@ -37,6 +37,7 @@ livox-viewer\run_web.bat [--sim] [--lan] [--port N]
 | `--convert IN.lvx2 OUT.mcap` | LVX2를 MCAP으로 바꾸고 끝냅니다. LVX2에는 IMU가 없어 점 토픽만 들어갑니다. |
 | `--sim-pattern mid360.csv` | 가상 라이다가 Livox 스캔 패턴표([livox_laser_simulation](https://github.com/Livox-SDK/livox_laser_simulation) `scan_mode/mid360.csv`)를 따릅니다. 파일은 따로 받습니다. |
 | `--sim-rotate 30` | 가상 라이다가 Z축으로 초당 30도 돕니다. 회전 보정 시험용입니다. |
+| `--sim-move circle,1.2,0.5` | 가상 라이다가 3초 멈춰 있다가 2초에 걸쳐 속도를 올려, 반지름 1.2 m 원을 0.5 m/s로 돕니다(진행 방향을 바라봄). `line,2,0.5`는 x축을 따라 ±2 m 왕복(방향 고정)입니다. IMU 가속도·각속도도 그 움직임대로 나오고, 높이를 잡을 수 있게 천장이 막힙니다. SLAM 이동 시험용이며, 정답 경로와의 비교는 [`tools/slam`](tools/slam/)을 보세요. |
 | `--ground dim` | 바닥 평면을 찾아 바닥 점을 회색으로(`dim`) 칠하거나 숨깁니다(`hide`). 끄려면 `off`입니다. |
 | `--mcap-points custom` | MCAP의 `/livox/lidar`를 livox_ros_driver2 CustomMsg로 씁니다. FAST-LIO의 Mid-360 설정이 이 형식을 받습니다. 기본은 PointCloud2입니다. |
 
