@@ -14,7 +14,9 @@ Livox Mid-360 라이다용 자체 점군 뷰어입니다. 공식 Livox Viewer 2�
 
 ## 네트워크
 
-라이다 192.168.1.3, PC 192.168.1.5/24 (유선 어댑터에 고정 IP 추가). 기본값은 `livox-viewer/config.json`에 있습니다. `tools/setup_host_ip.ps1`을 관리자 권한으로 실행하면 IP를 추가하고 UDP 포트(56000–56501)를 엽니다.
+라이다 192.168.1.3, PC 192.168.1.5/24 (유선 어댑터에 고정 IP 추가). 기본값은 `livox-viewer/config.json`에 있습니다. `tools/setup_host_ip.ps1`을 관리자 권한으로 실행하면 IP를 추가하고 UDP 포트(56000–56501)를 엽니다. 어댑터는 자동으로 고르며(Wi-Fi·가상·테더링 제외), 여러 개면 `-InterfaceAlias "이더넷 2"`처럼 지정합니다.
+
+Hyper-V/WSL이 켜진 PC에서는 WinNAT가 부팅 때 UDP 포트 묶음을 예약해 Livox 포트(56000, 56101, 56201, 56301, 56401)를 막을 수 있습니다(`WinError 10013`, 장치 상태가 안 나옴). `tools/reserve_livox_ports.ps1`을 관리자 권한으로 한 번 실행하면 이 포트들을 영구 예약해 둡니다. 확인: `netsh int ipv4 show excludedportrange protocol=udp`.
 
 ## 실행
 
